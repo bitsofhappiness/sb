@@ -1,0 +1,177 @@
+import crypto from 'node:crypto';
+import type {
+  BuildBrief,
+  BuildBriefCostAction,
+  ChatSession,
+} from '../types';
+import { redactText } from '../redact';
+import type { ILlmClient } from './llmClient';
+
+const COST_KEYWORDS: Array<{
+  regex: RegExp;
+  resourceKind: string;
+  spec: string;
+  estimatedMonthlyUsd: number;
+}> = [
+  {
+    regex: /\b(postgres|postgresql|cloud\s*sql|mysql|sql\s*database)\b/i,
+    resourceKind: 'cloud_sql_postgres',
+    spec: 'db-f1-micro, us-central1',
+    estimatedMonthlyUsd: 10,
+  },
+  {
+    regex: /\b(redis|memorystore|cache)\b/i,
+    resourceKind: 'memorystore_redis',
+    spec: 'Basic 1GB, us-central1',
+    estimatedMonthlyUsd: 35,
+  },
+  {
+    regex: /\b(firestore|nosql|document\s*db)\b/i,
+    resourceKind: 'firestore_native',
+    spec: 'nam5 multi-region (usage-based)',
+    estimatedMonthlyUsd: 5,
+  },
+  {
+    regex: /\b(storage\s*bucket|gcs|file\s*upload|image\s*upload|cloud\s*storage)\b/i,
+    resourceKind: 'cloud_storage_bucket',
+    spec: 'Standard regional bucket',
+    estimatedMonthlyUsd: 2,
+  },
+];
+
+export class Planner {
+  private sessions = new Map<string, ChatSession>();
+  private briefs = new Map<string, BuildBrief>();
+
+  constructor(private readonly llm: ILlmClient) {}
+
+  listSessions(): ChatSession[] {
+    return Array.from(this.sessions.values()).sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt)
+    );
+  }
+
+  getSession(sessionId: string): ChatSession | undefined {
+    return this.sessions.get(sessionId);
+  }
+
+  getBrief(briefId: string): BuildBrief | undefined {
+    return this.briefs.get(briefId);
+  }
+
+  listBriefs(): BuildBrief[] {
+    return Array.from(this.briefs.values()).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
+    );
+  }
+
+  approveBrief(briefId: string, approvedCostIds: string[]): BuildBrief {
+    const brief = this.briefs.get(briefId);
+    if (!brief) {
+      throw new Error(`BRIEF_NOT_FOUND: ${briefId}`);
+    }
+    const missingCostIds = brief.costActions
+      .filter((ca) => !approvedCostIds.includes(ca.id))
+      .map((ca) => ca.id);
+    if (missingCostIds.length > 0) {
+      throw new Error(
+        `COST_APPROVAL_REQUIRED: Explicit approval required for cost actions: ${missingCostIds.join(', ')}`
+      );
+    }
+    brief.status = 'APPROVED';
+    return brief;
+  }
+
+  markConsumed(briefId: string): void {
+    const brief = this.briefs.get(briefId);
+    if (brief) {
+      brief.status = 'CONSUMED';
+    }
+  }
+
+  async chat(
+    sessionId: string,
+    rawMessage: string
+  ): Promise<{ reply: string; brief?: BuildBrief; session: ChatSession }> {
+    const message = redactText(rawMessage.trim());
+    const now = new Date().toISOString();
+
+    let session = this.sessions.get(sessionId);
+    if (!session) {
+      session = {
+        sessionId,
+        title: message.slice(0, 48) || 'New Planning Session',
+        messages: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.sessions.set(sessionId, session);
+    }
+
+    session.messages.push({ role: 'user', content: message, timestamp: now });
+    session.updatedAt = now;
+
+    const shouldCreateBrief =
+      /\b(build|create|generate|confirm|ready|approve|brief|proceed|ship)\b/i.test(message);
+
+    let brief: BuildBrief | undefined;
+    if (shouldCreateBrief) {
+      const fullConversation = session.messages.map((m) => m.content).join('\n');
+      const costActions: BuildBriefCostAction[] = [];
+      for (const candidate of COST_KEYWORDS) {
+        if (candidate.regex.test(fullConversation)) {
+          costActions.push({
+            id: `cost_${crypto.randomUUID().slice(0, 8)}`,
+            resourceKind: candidate.resourceKind,
+            spec: candidate.spec,
+            estimatedMonthlyUsd: candidate.estimatedMonthlyUsd,
+          });
+        }
+      }
+
+      brief = {
+        briefId: `brf_${crypto.randomUUID().slice(0, 8)}`,
+        sessionId,
+        summary: message.slice(0, 140),
+        mode: /\bapi[- ]only\b/i.test(fullConversation)
+          ? 'api-only'
+          : /\bmpa\b/i.test(fullConversation)
+            ? 'mpa'
+            : 'hybrid',
+        pages: ['/', '/about'],
+        apis: [{ method: 'GET', path: '/api/health', description: 'Service health check' }],
+        packagesToInstall: [],
+        costActions,
+        status: 'PENDING_APPROVAL',
+        createdAt: now,
+      };
+      this.briefs.set(brief.briefId, brief);
+    }
+
+    const llmReply = await this.llm.generateText([
+      {
+        role: 'system',
+        content: [
+          'You are the AI Site Builder planning assistant.',
+          'Discuss requirements freely with the user, NEVER edit files directly, and NEVER request or repeat credentials.',
+          'All code changes occur only after the user explicitly approves a BuildBrief.',
+        ].join(' '),
+      },
+      ...session.messages.map((m) => ({ role: m.role, content: m.content })),
+    ]);
+
+    const reply = brief
+      ? `${llmReply}\n\nI've prepared Build Brief \`${brief.briefId}\` for your review. No code changes or billable resources will run until you approve it below.`
+      : llmReply;
+
+    session.messages.push({
+      role: 'assistant',
+      content: redactText(reply),
+      timestamp: new Date().toISOString(),
+      briefId: brief?.briefId,
+    });
+    session.updatedAt = new Date().toISOString();
+
+    return { reply: redactText(reply), brief, session };
+  }
+}

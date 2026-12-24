@@ -1,0 +1,347 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type { BuildBrief } from '../types';
+import { redactText } from '../redact';
+import { assertWritablePath, isProtectedPath } from './pathGuard';
+import { CostApprovalLog } from './costApprovalLog';
+import type { ConversationContent, ILlmClient, ToolDeclaration } from './llmClient';
+
+const execFileAsync = promisify(execFile);
+
+export const MAX_AGENT_ITERATIONS = 5;
+export const MAX_TOOL_TURNS = 24;
+
+export interface BuilderToolResult {
+  ok: boolean;
+  output: string;
+}
+
+const AGENT_TOOLS: ToolDeclaration[] = [
+  {
+    name: 'list_files',
+    description: 'List files and directories inside the workspace repository.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        directory: { type: 'STRING', description: 'Relative directory path (default ".")' },
+      },
+    },
+  },
+  {
+    name: 'read_file',
+    description: 'Read a text file from the workspace repository.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        path: { type: 'STRING', description: 'Relative file path to read' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'write_file',
+    description:
+      'Create or overwrite a file in the customer code zone (src/ etc). Protected platform paths are rejected.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        path: { type: 'STRING', description: 'Relative file path to write' },
+        content: { type: 'STRING', description: 'Complete file content' },
+      },
+      required: ['path', 'content'],
+    },
+  },
+  {
+    name: 'delete_file',
+    description: 'Delete a file in the customer code zone. Protected platform paths are rejected.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        path: { type: 'STRING', description: 'Relative file path to delete' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'install_package',
+    description: 'Install an npm package and update package-lock.json.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        packageName: { type: 'STRING', description: 'Valid npm package name' },
+      },
+      required: ['packageName'],
+    },
+  },
+  {
+    name: 'run_checks',
+    description: 'Run verification suite: TypeScript typecheck, ESLint, and Node tests.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {},
+    },
+  },
+];
+
+export class CodingAgent {
+  constructor(
+    private readonly workspaceRoot: string,
+    private readonly llm?: ILlmClient
+  ) {}
+
+  async readFile(relativePath: string): Promise<string> {
+    const resolved = path.resolve(this.workspaceRoot, relativePath);
+    if (!resolved.startsWith(`${path.resolve(this.workspaceRoot)}${path.sep}`)) {
+      throw new Error(`SECURITY_VIOLATION: Path escapes workspace: ${relativePath}`);
+    }
+    return fs.readFile(resolved, 'utf8');
+  }
+
+  async listFiles(directory: string = '.'): Promise<string[]> {
+    const target = path.resolve(this.workspaceRoot, directory);
+    const entries = await fs.readdir(target, { withFileTypes: true });
+    return entries
+      .filter((e) => e.name !== 'node_modules' && e.name !== '.git' && e.name !== 'dist')
+      .map((e) => {
+        const rel = path.posix.join(directory === '.' ? '' : directory, e.name);
+        return isProtectedPath(rel) ? `${rel} [LOCKED]` : rel;
+      });
+  }
+
+  async writeFile(relativePath: string, content: string): Promise<BuilderToolResult> {
+    const target = assertWritablePath(this.workspaceRoot, relativePath);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, content, 'utf8');
+    return { ok: true, output: `Wrote ${relativePath}` };
+  }
+
+  async deleteFile(relativePath: string): Promise<BuilderToolResult> {
+    const target = assertWritablePath(this.workspaceRoot, relativePath);
+    await fs.rm(target, { force: true });
+    return { ok: true, output: `Deleted ${relativePath}` };
+  }
+
+  async installPackage(packageName: string): Promise<BuilderToolResult> {
+    if (!/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/i.test(packageName)) {
+      throw new Error(`INVALID_PACKAGE_NAME: ${packageName}`);
+    }
+    const { stdout, stderr } = await execFileAsync('npm', ['install', packageName, '--save'], {
+      cwd: this.workspaceRoot,
+      maxBuffer: 10 * 1024 * 1024,
+    });
+    return { ok: true, output: redactText(`${stdout}\n${stderr}`.trim()) };
+  }
+
+  async runChecks(): Promise<BuilderToolResult> {
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        'sh',
+        ['-c', 'npm run build && npm run lint && npm test'],
+        {
+          cwd: this.workspaceRoot,
+          maxBuffer: 10 * 1024 * 1024,
+        }
+      );
+      return { ok: true, output: redactText(`${stdout}\n${stderr}`.trim()) };
+    } catch (err: any) {
+      return {
+        ok: false,
+        output: redactText([err?.message, err?.stdout, err?.stderr].filter(Boolean).join('\n')),
+      };
+    }
+  }
+
+  async assertBriefCostApprovals(brief: BuildBrief, approvalLog: CostApprovalLog): Promise<void> {
+    for (const action of brief.costActions) {
+      if (!action.approvalId) {
+        throw new Error(
+          `COST_APPROVAL_REQUIRED: Cost action ${action.id} (${action.resourceKind}) has no approvalId.`
+        );
+      }
+      const valid = await approvalLog.hasValidApproval(brief.briefId, action.approvalId);
+      if (!valid) {
+        throw new Error(
+          `COST_APPROVAL_INVALID: Missing or invalid HMAC signature for ${action.approvalId}`
+        );
+      }
+    }
+  }
+
+  private async dispatchTool(
+    name: string,
+    args: Record<string, unknown>,
+    filesModified: Set<string>
+  ): Promise<Record<string, unknown>> {
+    try {
+      switch (name) {
+        case 'list_files': {
+          const dir = typeof args.directory === 'string' ? args.directory : '.';
+          return { ok: true, files: await this.listFiles(dir) };
+        }
+        case 'read_file': {
+          const filePath = String(args.path ?? '');
+          return { ok: true, content: await this.readFile(filePath) };
+        }
+        case 'write_file': {
+          const filePath = String(args.path ?? '');
+          const content = String(args.content ?? '');
+          const res = await this.writeFile(filePath, content);
+          filesModified.add(filePath);
+          return { ok: res.ok, output: res.output };
+        }
+        case 'delete_file': {
+          const filePath = String(args.path ?? '');
+          const res = await this.deleteFile(filePath);
+          filesModified.add(filePath);
+          return { ok: res.ok, output: res.output };
+        }
+        case 'install_package': {
+          const pkg = String(args.packageName ?? '');
+          const res = await this.installPackage(pkg);
+          return { ok: res.ok, output: res.output };
+        }
+        case 'run_checks': {
+          const res = await this.runChecks();
+          return { ok: res.ok, output: res.output.slice(0, 6000) };
+        }
+        default:
+          return { ok: false, error: `Unknown tool: ${name}` };
+      }
+    } catch (err: any) {
+      return { ok: false, error: redactText(err?.message ?? String(err)) };
+    }
+  }
+
+  /**
+   * Executes the autonomous Gemini tool-calling coding loop with bounded verification retries
+   * (max 5 failed check attempts) against an approved BuildBrief.
+   */
+  async executeBrief(
+    brief: BuildBrief,
+    approvalLog: CostApprovalLog,
+    onLog?: (msg: string) => void
+  ): Promise<{ passed: boolean; iterations: number; lastOutput: string; filesModified: string[] }> {
+    if (brief.status !== 'APPROVED') {
+      throw new Error(`BUILD_GATE_DENIED: Brief ${brief.briefId} is ${brief.status}, not APPROVED.`);
+    }
+
+    await this.assertBriefCostApprovals(brief, approvalLog);
+
+    for (const pkg of brief.packagesToInstall) {
+      onLog?.(`Installing package ${pkg} (syncing package-lock.json)...`);
+      await this.installPackage(pkg);
+    }
+
+    const filesModified = new Set<string>();
+    let lastOutput = '';
+    let checkFailures = 0;
+    let lastCheckPassed = false;
+
+    if (this.llm) {
+      const systemPrompt = [
+        'You are the autonomous AI Site Builder coding agent.',
+        'Implement the approved BuildBrief cleanly by editing files ONLY inside src/ (never modify protected platform files, Dockerfile, app.json, deploy.sh, .agentignore, .github/workflows/, or .ai/cost-approvals.jsonl).',
+        'Use list_files and read_file first to understand the existing starter site.',
+        'After making edits, call run_checks() to verify build, lint, and tests.',
+        'If run_checks() fails, inspect the error output, fix the code, and re-run run_checks() until it passes.',
+      ].join(' ');
+
+      const contents: ConversationContent[] = [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: `Implement this approved BuildBrief:\n${JSON.stringify(brief, null, 2)}`,
+            },
+          ],
+        },
+      ];
+
+      for (let turn = 1; turn <= MAX_TOOL_TURNS; turn++) {
+        const res = await this.llm.generateWithTools({
+          systemPrompt,
+          contents,
+          tools: AGENT_TOOLS,
+        });
+
+        if (res.text) {
+          onLog?.(`[agent] ${res.text.slice(0, 300)}`);
+        }
+
+        if (res.toolCalls.length === 0) {
+          break;
+        }
+
+        contents.push(res.modelContent);
+        const toolResponses: ConversationContent['parts'] = [];
+
+        for (const call of res.toolCalls) {
+          onLog?.(`[tool] ${call.name}(${JSON.stringify(call.args).slice(0, 120)})`);
+          const result = await this.dispatchTool(call.name, call.args, filesModified);
+          if (call.name === 'run_checks') {
+            lastOutput = String(result.output ?? result.error ?? '');
+            lastCheckPassed = Boolean(result.ok);
+            if (!lastCheckPassed) {
+              checkFailures++;
+              onLog?.(`Checks failed (${checkFailures}/${MAX_AGENT_ITERATIONS}): ${lastOutput.slice(0, 300)}`);
+            } else {
+              onLog?.('All checks (build, lint, test) passed.');
+            }
+          }
+          toolResponses.push({
+            functionResponse: {
+              name: call.name,
+              response: result,
+            },
+          });
+        }
+
+        contents.push({ role: 'user', parts: toolResponses });
+
+        if (checkFailures >= MAX_AGENT_ITERATIONS) {
+          return {
+            passed: false,
+            iterations: checkFailures,
+            lastOutput,
+            filesModified: Array.from(filesModified),
+          };
+        }
+      }
+    }
+
+    if (lastCheckPassed) {
+      return {
+        passed: true,
+        iterations: Math.max(1, checkFailures),
+        lastOutput,
+        filesModified: Array.from(filesModified),
+      };
+    }
+
+    // Final verification pass
+    for (let iteration = checkFailures + 1; iteration <= MAX_AGENT_ITERATIONS; iteration++) {
+      onLog?.(`Verification iteration ${iteration}/${MAX_AGENT_ITERATIONS}...`);
+      const result = await this.runChecks();
+      lastOutput = result.output;
+      if (result.ok) {
+        onLog?.('All checks (build, lint, test) passed.');
+        return {
+          passed: true,
+          iterations: iteration,
+          lastOutput,
+          filesModified: Array.from(filesModified),
+        };
+      }
+      onLog?.(`Checks failed on iteration ${iteration}: ${result.output.slice(0, 400)}`);
+    }
+
+    return {
+      passed: false,
+      iterations: MAX_AGENT_ITERATIONS,
+      lastOutput,
+      filesModified: Array.from(filesModified),
+    };
+  }
+}

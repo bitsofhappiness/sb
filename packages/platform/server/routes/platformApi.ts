@@ -1,0 +1,408 @@
+import type { FastifyInstance } from 'fastify';
+import os from 'node:os';
+import path from 'node:path';
+import { hashPassword } from '../auth/basicAuth';
+import { ISecretStore, SECRET_NAMES } from '../secrets/secretStore';
+import { GitEngine } from '../git/gitEngine';
+import { JobTracker } from '../build/jobTracker';
+import { CloudBuildDeployer } from '../build/cloudBuild';
+import { Planner } from '../agent/planner';
+import { CodingAgent } from '../agent/builder';
+import { VertexLlmClient } from '../agent/llmClient';
+import { CostApprovalLog } from '../agent/costApprovalLog';
+import { McpProvisioner } from '../mcp/provisioner';
+import { redactText } from '../redact';
+import type { CostApprovalEntry, RepoConfig } from '../types';
+
+export interface PlatformDependencies {
+  repoRoot: string;
+  secretStore: ISecretStore;
+  gitEngine: GitEngine;
+  jobTracker: JobTracker;
+  deployer: CloudBuildDeployer;
+  planner: Planner;
+  approvalLog: CostApprovalLog;
+  provisioner: McpProvisioner;
+}
+
+const DEFAULT_REPO_CONFIG: RepoConfig = {
+  repoUrl: '',
+  defaultBranch: 'main',
+};
+
+async function getRepoConfig(secretStore: ISecretStore): Promise<RepoConfig> {
+  const raw = await secretStore.getLatest(SECRET_NAMES.REPO_CONFIG);
+  if (!raw) return { ...DEFAULT_REPO_CONFIG };
+  try {
+    return { ...DEFAULT_REPO_CONFIG, ...(JSON.parse(raw) as Partial<RepoConfig>) };
+  } catch {
+    return { ...DEFAULT_REPO_CONFIG };
+  }
+}
+
+export async function registerPlatformApiRoutes(
+  app: FastifyInstance,
+  deps: PlatformDependencies
+): Promise<void> {
+  const { secretStore, gitEngine, jobTracker, deployer, planner, approvalLog, provisioner } = deps;
+
+  app.get('/settings', async () => {
+    const [config, gitToken, adminHash] = await Promise.all([
+      getRepoConfig(secretStore),
+      secretStore.getLatest(SECRET_NAMES.GIT_TOKEN),
+      secretStore.getLatest(SECRET_NAMES.ADMIN_HASH),
+    ]);
+    return {
+      repoUrl: config.repoUrl,
+      defaultBranch: config.defaultBranch,
+      upstreamUrl: config.upstreamUrl ?? '',
+      hasGitToken: Boolean(gitToken),
+      mustRotatePassword: !adminHash,
+    };
+  });
+
+  app.put<{
+    Body: { repoUrl?: string; defaultBranch?: string; upstreamUrl?: string; gitToken?: string };
+  }>('/settings', async (req) => {
+    const body = req.body ?? {};
+    const updatedKeys: string[] = [];
+
+    if (
+      body.repoUrl !== undefined ||
+      body.defaultBranch !== undefined ||
+      body.upstreamUrl !== undefined
+    ) {
+      const current = await getRepoConfig(secretStore);
+      const next: RepoConfig = {
+        repoUrl: body.repoUrl !== undefined ? body.repoUrl.trim() : current.repoUrl,
+        defaultBranch:
+          body.defaultBranch !== undefined
+            ? body.defaultBranch.trim() || 'main'
+            : current.defaultBranch,
+        upstreamUrl:
+          body.upstreamUrl !== undefined ? body.upstreamUrl.trim() : current.upstreamUrl,
+      };
+      await secretStore.putNewVersion(SECRET_NAMES.REPO_CONFIG, JSON.stringify(next));
+      if (body.repoUrl !== undefined) updatedKeys.push('repoUrl');
+      if (body.defaultBranch !== undefined) updatedKeys.push('defaultBranch');
+      if (body.upstreamUrl !== undefined) updatedKeys.push('upstreamUrl');
+    }
+
+    if (body.gitToken !== undefined && body.gitToken.trim().length > 0) {
+      await secretStore.putNewVersion(SECRET_NAMES.GIT_TOKEN, body.gitToken.trim());
+      updatedKeys.push('gitToken');
+    }
+
+    return { success: true, updatedKeys };
+  });
+
+  app.put<{ Body: { newPassword?: string } }>('/settings/password', async (req, reply) => {
+    const newPassword = req.body?.newPassword ?? '';
+    if (newPassword.length < 10) {
+      return reply.code(400).send({
+        error: 'WEAK_PASSWORD',
+        message: 'Password must be at least 10 characters long.',
+      });
+    }
+    const newHash = await hashPassword(newPassword);
+    await secretStore.putNewVersion(SECRET_NAMES.ADMIN_HASH, newHash);
+    secretStore.evict(SECRET_NAMES.ADMIN_HASH);
+    return { status: 'PASSWORD_ROTATED' };
+  });
+
+  app.get('/chat/sessions', async () => {
+    return { sessions: planner.listSessions() };
+  });
+
+  app.get('/briefs', async () => {
+    return { briefs: planner.listBriefs() };
+  });
+
+  app.post<{ Body: { sessionId?: string; message?: string } }>('/chat', async (req, reply) => {
+    const sessionId = req.body?.sessionId?.trim();
+    const message = req.body?.message?.trim();
+    if (!sessionId || !message) {
+      return reply.code(400).send({ error: 'MISSING_FIELDS', message: 'sessionId and message are required.' });
+    }
+    const result = await planner.chat(sessionId, message);
+    return { reply: result.reply, brief: result.brief, session: result.session };
+  });
+
+  app.post<{ Params: { briefId: string }; Body: { costActionIds?: string[] } }>(
+    '/briefs/:briefId/approve',
+    async (req, reply) => {
+      const { briefId } = req.params;
+      const costActionIds = req.body?.costActionIds ?? [];
+      const brief = planner.getBrief(briefId);
+      if (!brief) {
+        return reply.code(404).send({ error: 'BRIEF_NOT_FOUND' });
+      }
+
+      const missing = brief.costActions
+        .filter((ca) => !costActionIds.includes(ca.id))
+        .map((ca) => ca.id);
+      if (missing.length > 0) {
+        return reply.code(400).send({
+          error: 'COST_APPROVAL_REQUIRED',
+          message: `All cost actions must be explicitly approved: ${missing.join(', ')}`,
+          missingCostActionIds: missing,
+        });
+      }
+
+      const approvals: CostApprovalEntry[] = [];
+      for (const action of brief.costActions) {
+        const entry = await approvalLog.appendApproval({
+          briefId: brief.briefId,
+          resourceKind: action.resourceKind,
+          spec: action.spec,
+          estimatedMonthlyUsd: action.estimatedMonthlyUsd,
+        });
+        action.approvalId = entry.approvalId;
+        approvals.push(entry);
+      }
+
+      planner.approveBrief(brief.briefId, costActionIds);
+      return { status: 'APPROVED', approvals, brief };
+    }
+  );
+
+  app.get('/jobs', async () => {
+    return { jobs: jobTracker.listJobs() };
+  });
+
+  app.post<{ Body: { briefId?: string } }>('/builds', async (req, reply) => {
+    const briefId = req.body?.briefId?.trim();
+    if (!briefId) {
+      return reply.code(400).send({ error: 'MISSING_BRIEF_ID' });
+    }
+    const brief = planner.getBrief(briefId);
+    if (!brief) {
+      return reply.code(404).send({ error: 'BRIEF_NOT_FOUND' });
+    }
+    if (brief.status !== 'APPROVED') {
+      return reply.code(403).send({
+        error: 'BUILD_GATE_DENIED',
+        message: 'Brief must be explicitly approved before dispatching a build.',
+      });
+    }
+
+    for (const action of brief.costActions) {
+      if (!action.approvalId || !(await approvalLog.hasValidApproval(brief.briefId, action.approvalId))) {
+        return reply.code(403).send({
+          error: 'COST_APPROVAL_INVALID',
+          message: `Missing valid approval signature for cost action ${action.id}.`,
+        });
+      }
+    }
+
+    const job = jobTracker.createJob(brief.briefId, brief.summary);
+    planner.markConsumed(brief.briefId);
+
+    // Run build pipeline asynchronously with SSE progress updates
+    void (async () => {
+      try {
+        const config = await getRepoConfig(secretStore);
+        const token = await secretStore.getLatest(SECRET_NAMES.GIT_TOKEN);
+        const workspaceDir = path.join(os.tmpdir(), 'workspaces', job.jobId);
+
+        jobTracker.emit(job.jobId, 'CODING', `Preparing workspace for brief ${brief.briefId}...`);
+
+        for (const action of brief.costActions) {
+          const prov = await provisioner.provisionApprovedResource(brief.briefId, action);
+          jobTracker.emit(job.jobId, 'CODING', `MCP (${prov.status}): ${prov.details}`);
+        }
+
+        let workspaceDirForBuild: string | undefined;
+        if (config.repoUrl) {
+          await gitEngine.cloneRepo(config.repoUrl, workspaceDir, config.defaultBranch, token);
+          await gitEngine.createBranch(workspaceDir, job.branch);
+
+          const agent = new CodingAgent(workspaceDir, new VertexLlmClient());
+          jobTracker.emit(job.jobId, 'TESTING', 'Running autonomous coding & verification loop...');
+          const res = await agent.executeBrief(brief, approvalLog, (msg) =>
+            jobTracker.emit(job.jobId, 'TESTING', msg)
+          );
+          if (!res.passed) {
+            jobTracker.emit(job.jobId, 'FAILED', 'Verification suite failed after max retries.', {
+              error: res.lastOutput.slice(0, 1000),
+            });
+            return;
+          }
+
+          jobTracker.emit(job.jobId, 'PUSHING', `Pushing branch ${job.branch} to remote...`);
+          const sha = await gitEngine.commitAndPushBranch(
+            workspaceDir,
+            job.branch,
+            `origin/${config.defaultBranch}`,
+            brief.summary,
+            brief.briefId,
+            token
+          );
+          jobTracker.markCommit(job.jobId, sha);
+          workspaceDirForBuild = workspaceDir;
+        } else {
+          jobTracker.emit(
+            job.jobId,
+            'TESTING',
+            'No Git repoUrl configured; skipping remote clone/push in preview simulation.'
+          );
+        }
+
+        jobTracker.emit(job.jobId, 'BUILDING', 'Starting Cloud Build...');
+        const preview = await deployer.buildAndDeployPreview({
+          jobId: job.jobId,
+          repoUrl: config.repoUrl,
+          branch: job.branch,
+          workspaceDir: workspaceDirForBuild,
+          onLog: (msg) => jobTracker.emit(job.jobId, 'DEPLOYING_PREVIEW', msg),
+        });
+
+        jobTracker.emit(
+          job.jobId,
+          'READY_FOR_PREVIEW',
+          `Preview ready at ${preview.previewUrl}`,
+          { previewUrl: preview.previewUrl, revisionName: preview.revisionName }
+        );
+      } catch (err: any) {
+        jobTracker.emit(job.jobId, 'FAILED', redactText(err?.message ?? String(err)), {
+          error: redactText(err?.message ?? String(err)),
+        });
+      }
+    })();
+
+    return reply.code(202).send({
+      jobId: job.jobId,
+      branch: job.branch,
+      status: 'QUEUED',
+    });
+  });
+
+  app.get<{ Params: { jobId: string } }>('/jobs/:jobId/events', async (req, reply) => {
+    const { jobId } = req.params;
+    const job = jobTracker.getJob(jobId);
+    if (!job) {
+      return reply.code(404).send({ error: 'JOB_NOT_FOUND' });
+    }
+
+    reply.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    });
+
+    for (const event of job.events) {
+      reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
+    }
+
+    const unsubscribe = jobTracker.subscribe(jobId, (event) => {
+      reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
+    });
+
+    req.raw.on('close', () => {
+      unsubscribe();
+    });
+  });
+
+  app.post<{ Params: { jobId: string } }>('/jobs/:jobId/retry', async (req, reply) => {
+    const { jobId } = req.params;
+    const resumed = jobTracker.resumeJob(jobId);
+    if (!resumed) {
+      return reply.code(404).send({ error: 'JOB_NOT_FOUND' });
+    }
+    return { jobId: resumed.jobId, status: 'RESUMED' };
+  });
+
+  app.get('/history', async () => {
+    try {
+      return await gitEngine.getHistory(deps.repoRoot, 30);
+    } catch {
+      return [];
+    }
+  });
+
+  app.post<{ Body: { jobId?: string; revisionName?: string } }>('/promote', async (req, reply) => {
+    const revisionName = req.body?.revisionName?.trim();
+    const jobId = req.body?.jobId?.trim();
+    if (!revisionName) {
+      return reply.code(400).send({ error: 'MISSING_REVISION_NAME' });
+    }
+
+    const { liveUrl } = await deployer.promoteRevision(revisionName);
+    if (jobId) {
+      const job = jobTracker.getJob(jobId);
+      if (job) {
+        const config = await getRepoConfig(secretStore);
+        const token = await secretStore.getLatest(SECRET_NAMES.GIT_TOKEN);
+        if (config.repoUrl && job.branch) {
+          const workspaceDir = path.join(os.tmpdir(), 'workspaces', job.jobId);
+          const mergedSha = await gitEngine.mergeBranchToMain(
+            workspaceDir,
+            job.branch,
+            config.defaultBranch,
+            token
+          );
+          await jobTracker.recordLastCommit(mergedSha, revisionName);
+          return { status: 'PROMOTED', liveUrl, mergedSha };
+        }
+        if (job.commitSha) {
+          await jobTracker.recordLastCommit(job.commitSha, revisionName);
+        }
+      }
+    }
+    return { status: 'PROMOTED', liveUrl };
+  });
+
+  app.post<{ Body: { targetSha?: string } }>('/rollback/preview', async (req, reply) => {
+    const targetSha = req.body?.targetSha?.trim();
+    if (!targetSha) {
+      return reply.code(400).send({ error: 'MISSING_TARGET_SHA' });
+    }
+    const config = await getRepoConfig(secretStore);
+    const preview = await deployer.buildAndDeployPreview({
+      jobId: `rb-${targetSha.slice(0, 8)}`,
+      repoUrl: config.repoUrl,
+      branch: targetSha,
+    });
+    return { previewUrl: preview.previewUrl, revisionName: preview.revisionName };
+  });
+
+  app.post<{ Body: { targetSha?: string; revisionName?: string } }>(
+    '/rollback/promote',
+    async (req, reply) => {
+      const targetSha = req.body?.targetSha?.trim();
+      const revisionName = req.body?.revisionName?.trim() ?? `rev-${targetSha?.slice(0, 7) ?? ''}`;
+      if (!targetSha) {
+        return reply.code(400).send({ error: 'MISSING_TARGET_SHA' });
+      }
+      const config = await getRepoConfig(secretStore);
+      const token = await secretStore.getLatest(SECRET_NAMES.GIT_TOKEN);
+      const archiveBranch = await gitEngine.promoteRollback(
+        deps.repoRoot,
+        targetSha,
+        config.defaultBranch,
+        token
+      );
+      await deployer.promoteRevision(revisionName);
+      await jobTracker.recordLastCommit(targetSha, revisionName);
+      return { archiveBranch, activeSha: targetSha };
+    }
+  );
+
+  app.post('/upstream/sync', async (req, reply) => {
+    const config = await getRepoConfig(secretStore);
+    if (!config.upstreamUrl) {
+      return reply.code(400).send({
+        error: 'UPSTREAM_URL_NOT_CONFIGURED',
+        message: 'Set upstreamUrl in Settings before running upstream sync.',
+      });
+    }
+    const token = await secretStore.getLatest(SECRET_NAMES.GIT_TOKEN);
+    const result = await gitEngine.syncUpstream(
+      deps.repoRoot,
+      config.upstreamUrl,
+      config.defaultBranch,
+      token
+    );
+    return { status: result.status, logs: result.logs };
+  });
+}

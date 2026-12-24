@@ -1,0 +1,40 @@
+{
+  "name": "ai-site-builder",
+  "description": "Single-tenant AI Site Builder on Google Cloud Run",
+  "env": {
+    "SERVICE_NAME": {
+      "description": "Name of the Cloud Run service to deploy",
+      "value": "ai-site-builder",
+      "required": true
+    },
+    "CLOUD_RUN_REGION": {
+      "description": "Google Cloud region for Cloud Run",
+      "value": "us-central1",
+      "required": true
+    },
+    "GEMINI_MODEL": {
+      "description": "Vertex AI Gemini model for planning and coding",
+      "value": "gemini-2.5-flash",
+      "required": false
+    }
+  },
+  "options": {
+    "allow-unauthenticated": true,
+    "memory": "1Gi",
+    "cpu": "1",
+    "port": 8080,
+    "http2": false
+  },
+  "hooks": {
+    "prebuild": {
+      "commands": [
+        "bash deploy.sh --prepare-only"
+      ]
+    },
+    "postcreate": {
+      "commands": [
+        "bash deploy.sh --finalize"
+      ]
+    }
+  }
+}

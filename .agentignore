@@ -1,0 +1,14 @@
+# Protected platform paths excluded from AI agent modifications
+packages/platform/
+.ai/cost-approvals.jsonl
+.github/workflows/
+Dockerfile
+app.json
+deploy.sh
+.agentignore
+
+# Runtime and dependency caches
+node_modules/
+dist/
+.env
+.env.*
