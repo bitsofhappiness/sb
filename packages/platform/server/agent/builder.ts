@@ -226,7 +226,9 @@ export class CodingAgent {
         }
         case 'run_checks': {
           const res = await this.runChecks();
-          return { ok: res.ok, output: res.output.slice(0, 6000) };
+          const trimmed =
+            res.output.length > 6000 ? res.output.slice(-6000) : res.output;
+          return { ok: res.ok, output: trimmed };
         }
         default:
           return { ok: false, error: `Unknown tool: ${name}` };
@@ -269,6 +271,7 @@ export class CodingAgent {
         'Use environment variables for service config and rely on Application Default Credentials (ADC) on Cloud Run — never hardcode secrets or tokens.',
         'Implement the approved BuildBrief cleanly by editing files ONLY inside src/ (never modify protected platform files, Dockerfile, app.json, deploy.sh, .agentignore, .github/workflows/, or .ai/cost-approvals.jsonl).',
         'Use list_files and read_file first to understand the existing starter site.',
+        'When adding or changing pages, APIs, or behavior, add or update matching tests under src/tests/ (without weakening protected platform security assertions).',
         'After making edits, call run_checks() to verify build, lint, and tests.',
         'If run_checks() fails, inspect the error output, fix the code, and re-run run_checks() until it passes.',
       ].join(' ');
@@ -310,7 +313,9 @@ export class CodingAgent {
             lastCheckPassed = Boolean(result.ok);
             if (!lastCheckPassed) {
               checkFailures++;
-              onLog?.(`Checks failed (${checkFailures}/${MAX_AGENT_ITERATIONS}): ${lastOutput.slice(0, 300)}`);
+              onLog?.(
+                `Checks failed (${checkFailures}/${MAX_AGENT_ITERATIONS}):\n${lastOutput.slice(-1200)}`
+              );
             } else {
               onLog?.('All checks (build, lint, test) passed.');
             }
@@ -359,7 +364,7 @@ export class CodingAgent {
           filesModified: Array.from(filesModified),
         };
       }
-      onLog?.(`Checks failed on iteration ${iteration}: ${result.output.slice(0, 400)}`);
+      onLog?.(`Checks failed on iteration ${iteration}:\n${result.output.slice(-1200)}`);
     }
 
     return {

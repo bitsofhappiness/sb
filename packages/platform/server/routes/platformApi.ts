@@ -344,7 +344,7 @@ export async function registerPlatformApiRoutes(
           );
           if (!res.passed) {
             jobTracker.emit(job.jobId, 'FAILED', 'Verification suite failed after max retries.', {
-              error: res.lastOutput.slice(0, 1000),
+              error: res.lastOutput.slice(-1500),
             });
             return;
           }

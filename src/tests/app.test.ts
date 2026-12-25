@@ -31,10 +31,10 @@ describe('server integration', () => {
       assert.equal(healthz.statusCode, 200);
       assert.equal(healthz.json().status, 'ok');
 
-      // Public site & health API are open
+      // Public site & health API are open (do not assert starter-page copy since AI rewrites home.ts)
       const home = await app.inject({ method: 'GET', url: '/' });
       assert.equal(home.statusCode, 200);
-      assert.ok(home.body.includes('Open Admin Console'));
+      assert.ok(home.body.length > 0);
 
       const health = await app.inject({ method: 'GET', url: '/api/health' });
       assert.equal(health.statusCode, 200);
