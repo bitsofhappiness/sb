@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CostApprovalLog } from '../../packages/platform/server/agent/costApprovalLog';
 import {
+  buildToolArguments,
   McpProvisioner,
   OFFICIAL_GCP_MCP_ENDPOINTS,
   resolveGcpMcpEndpoint,
@@ -62,5 +63,28 @@ describe('McpProvisioner official Google Cloud MCP endpoints', () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('populates Firestore create_database defaults using deployment region', () => {
+    const args = buildToolArguments(
+      {
+        name: 'create_database',
+        inputSchema: {
+          properties: { parent: {}, databaseId: {}, database: {} },
+          required: ['parent', 'databaseId', 'database'],
+        },
+      },
+      'firestore_native',
+      'storefront catalog',
+      'sb-test-518816',
+      'us-central1'
+    );
+
+    assert.equal(args.parent, 'projects/sb-test-518816');
+    assert.equal(args.databaseId, 'site-db-storefront-catalog');
+    assert.deepEqual(args.database, {
+      type: 'FIRESTORE_NATIVE',
+      locationId: 'us-central1',
+    });
   });
 });

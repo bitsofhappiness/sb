@@ -93,19 +93,33 @@ export function resolveGcpMcpEndpoint(resourceKind: string): string | null {
   return OFFICIAL_GCP_MCP_ENDPOINTS[resourceKind] ?? null;
 }
 
+export function deriveResourceName(prefix: string, specOrPurpose: string): string {
+  const slug = specOrPurpose
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24);
+  return slug ? `${prefix}-${slug}` : `${prefix}-main`;
+}
+
 /**
  * Builds only arguments accepted by the discovered MCP tool inputSchema so we never
  * send unknown custom fields (like approvalId/briefId) to official Google MCP servers.
  */
-function buildToolArguments(
+export function buildToolArguments(
   tool: McpToolInfo | undefined,
+  resourceKind: string,
+  spec: string,
   projectId: string | undefined,
   region: string
 ): Record<string, unknown> {
   const props = tool?.inputSchema?.properties ?? {};
   const args: Record<string, unknown> = {};
   if ('parent' in props && projectId) {
-    args.parent = `projects/${projectId}/locations/${region}`;
+    args.parent =
+      resourceKind === 'firestore_native'
+        ? `projects/${projectId}`
+        : `projects/${projectId}/locations/${region}`;
   }
   if ('project' in props && projectId) {
     args.project = projectId;
@@ -119,6 +133,20 @@ function buildToolArguments(
   if ('region' in props) {
     args.region = region;
   }
+
+  // Firestore create_database defaults using the current deployment region
+  if (resourceKind === 'firestore_native') {
+    if ('databaseId' in props) {
+      args.databaseId = deriveResourceName('site-db', spec);
+    }
+    if ('database' in props) {
+      args.database = {
+        type: 'FIRESTORE_NATIVE',
+        locationId: region,
+      };
+    }
+  }
+
   return args;
 }
 
@@ -358,7 +386,13 @@ export class McpProvisioner {
     }
 
     const region = process.env.CLOUD_RUN_REGION ?? 'us-central1';
-    const args = buildToolArguments(matchedTool, process.env.GOOGLE_CLOUD_PROJECT, region);
+    const args = buildToolArguments(
+      matchedTool,
+      action.resourceKind,
+      action.spec,
+      process.env.GOOGLE_CLOUD_PROJECT,
+      region
+    );
     const required = matchedTool.inputSchema?.required ?? [];
     const missing = required.filter((key) => !(key in args));
 
@@ -383,12 +417,23 @@ export class McpProvisioner {
     });
 
     if (rpc?.result?.isError) {
+      const errText = redactText(JSON.stringify(rpc.result.content ?? rpc.result));
+      if (/already exists|ALREADY_EXISTS/i.test(errText)) {
+        return {
+          resourceKind: action.resourceKind,
+          spec: action.spec,
+          endpoint,
+          status: 'PROVISIONED',
+          details: `Resource already exists via ${matchedTool.name} on ${endpoint} (${region}).`,
+          rawResult: rpc.result,
+        };
+      }
       return {
         resourceKind: action.resourceKind,
         spec: action.spec,
         endpoint,
         status: 'NEEDS_MANUAL_CONFIG',
-        details: `MCP tool "${matchedTool.name}" returned an error: ${redactText(JSON.stringify(rpc.result.content ?? rpc.result))}. Continuing build.`,
+        details: `MCP tool "${matchedTool.name}" returned an error: ${errText}. Continuing build.`,
         rawResult: rpc.result,
       };
     }

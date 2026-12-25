@@ -89,7 +89,7 @@ export class CodingAgent {
   constructor(
     private readonly workspaceRoot: string,
     private readonly llm?: ILlmClient
-  ) {}
+  ) { }
 
   async readFile(relativePath: string): Promise<string> {
     const resolved = path.resolve(this.workspaceRoot, relativePath);
@@ -157,20 +157,42 @@ export class CodingAgent {
   async runChecks(): Promise<BuilderToolResult> {
     try {
       await this.ensureDependencies();
+      const cleanTestEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        NODE_ENV: 'development',
+        LLM_MIN_GAP_MS: '0',
+        MCP_MIN_GAP_MS: '0',
+      };
+      // Prevent unit tests inside Cloud Run from calling live GCP APIs
+      delete cleanTestEnv.GOOGLE_CLOUD_PROJECT;
+      delete cleanTestEnv.GEMINI_API_KEY;
+      delete cleanTestEnv.MCP_AUTH_TOKEN;
+      delete cleanTestEnv.GCP_MCP_SERVER_URL;
+
       const { stdout, stderr } = await execFileAsync(
         'sh',
         ['-c', 'npm run build && npm run lint && npm test'],
         {
           cwd: this.workspaceRoot,
-          env: { ...process.env, NODE_ENV: 'development' },
+          env: cleanTestEnv,
           maxBuffer: 10 * 1024 * 1024,
         }
       );
       return { ok: true, output: redactText(`${stdout}\n${stderr}`.trim()) };
     } catch (err: any) {
+      const combined = redactText(
+        [err?.message, err?.stdout, err?.stderr].filter(Boolean).join('\n')
+      );
+      const failureLines = combined
+        .split('\n')
+        .filter((line) => /not ok |✖|Error:|AssertionError|error TS|error\s+@|tests |pass |fail /i.test(line));
+      const summary =
+        failureLines.length > 0
+          ? `${failureLines.slice(-40).join('\n')}\n---\n${combined.slice(-2000)}`
+          : combined.slice(-4000);
       return {
         ok: false,
-        output: redactText([err?.message, err?.stdout, err?.stderr].filter(Boolean).join('\n')),
+        output: summary,
       };
     }
   }
@@ -273,7 +295,7 @@ export class CodingAgent {
         'Use list_files and read_file first to understand the existing starter site.',
         'When adding or changing pages, APIs, or behavior, add or update matching tests under src/tests/ (without weakening protected platform security assertions).',
         'After making edits, call run_checks() to verify build, lint, and tests.',
-        'If run_checks() fails, inspect the error output, fix the code, and re-run run_checks() until it passes.',
+        'If run_checks() fails, inspect the error output, fix the code, and re-run run_checks() until it passes. give 1 line summary of every error and your approach to fix it',
       ].join(' ');
 
       const contents: ConversationContent[] = [
@@ -314,7 +336,7 @@ export class CodingAgent {
             if (!lastCheckPassed) {
               checkFailures++;
               onLog?.(
-                `Checks failed (${checkFailures}/${MAX_AGENT_ITERATIONS}):\n${lastOutput.slice(-1200)}`
+                `Checks failed (${checkFailures}/${MAX_AGENT_ITERATIONS}):\n${lastOutput.slice(0, 1800)}`
               );
             } else {
               onLog?.('All checks (build, lint, test) passed.');
@@ -364,7 +386,7 @@ export class CodingAgent {
           filesModified: Array.from(filesModified),
         };
       }
-      onLog?.(`Checks failed on iteration ${iteration}:\n${result.output.slice(-1200)}`);
+      onLog?.(`Checks failed on iteration ${iteration}:\n${result.output.slice(0, 1800)}`);
     }
 
     return {
