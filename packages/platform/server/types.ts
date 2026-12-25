@@ -11,6 +11,7 @@ export interface BuildBriefCostAction {
   resourceKind: string;
   spec: string;
   estimatedMonthlyUsd: number;
+  requiredRoles?: string[];
   approvalId?: string;
 }
 
@@ -33,6 +34,7 @@ export interface CostApprovalEntry {
   resourceKind: string;
   spec: string;
   estimatedMonthlyUsd: number;
+  requiredRoles?: string[];
   approvedAt: string;
   sha256: string;
 }

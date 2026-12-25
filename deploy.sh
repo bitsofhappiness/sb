@@ -49,7 +49,7 @@ prepare_infra() {
       --display-name="AI Site Builder Runtime SA" \
       --project="${PROJECT_ID}"
 
-  echo "3) Binding IAM roles..."
+  echo "3) Checking & binding IAM roles..."
   ROLES=(
     "roles/cloudbuild.builds.editor"
     "roles/run.developer"
@@ -62,11 +62,21 @@ prepare_infra() {
     "roles/cloudsql.admin"
     "roles/datastore.user"
     "roles/redis.admin"
+    "roles/resourcemanager.projectIamAdmin"
   )
+  EXISTING_POLICY=$(gcloud projects get-iam-policy "${PROJECT_ID}" \
+    --flatten="bindings[].members" \
+    --filter="bindings.members:serviceAccount:${SA_EMAIL}" \
+    --format="value(bindings.role)" 2>/dev/null || echo "")
   for ROLE in "${ROLES[@]}"; do
-    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-      --member="serviceAccount:${SA_EMAIL}" \
-      --role="${ROLE}" --quiet >/dev/null
+    if printf "%s\n" "${EXISTING_POLICY}" | grep -Fxq "${ROLE}"; then
+      echo "  [skip] ${ROLE} already bound"
+    else
+      echo "  [bind] ${ROLE}"
+      gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+        --member="serviceAccount:${SA_EMAIL}" \
+        --role="${ROLE}" --quiet >/dev/null
+    fi
   done
 
   echo "4) Ensuring Artifact Registry repo and build staging bucket exist..."

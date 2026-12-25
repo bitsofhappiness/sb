@@ -24,6 +24,7 @@ export class CostApprovalLog {
       resourceKind: entry.resourceKind,
       spec: entry.spec,
       estimatedMonthlyUsd: entry.estimatedMonthlyUsd,
+      requiredRoles: entry.requiredRoles ?? [],
       approvedAt: entry.approvedAt,
     });
     return crypto
@@ -43,6 +44,7 @@ export class CostApprovalLog {
       resourceKind: input.resourceKind,
       spec: input.spec,
       estimatedMonthlyUsd: input.estimatedMonthlyUsd,
+      requiredRoles: input.requiredRoles ?? [],
       approvedAt: new Date().toISOString(),
     };
 

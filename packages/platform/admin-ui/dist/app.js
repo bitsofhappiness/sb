@@ -69,16 +69,23 @@
     const costHtml = brief.costActions.length
       ? `
         <div class="cost-alert">
-          <strong>Cost Approval Required:</strong> The following cloud resources may incur charges.
-          Check each item to explicitly approve it before building:
+          <strong>Cost &amp; IAM Permission Approval Required:</strong>
+          The following cloud resources may incur charges and/or grant IAM permissions to your service account.
+          Check each item to explicitly approve before building:
           ${brief.costActions
-            .map(
-              (c) => `
+            .map((c) => {
+              const roles = Array.isArray(c.requiredRoles) && c.requiredRoles.length
+                ? `<div class="role-badge">Grants IAM: <code>${c.requiredRoles.map(esc).join(', ')}</code></div>`
+                : '';
+              return `
             <label class="cost-item">
               <input type="checkbox" class="cost-check" value="${esc(c.id)}" />
-              <span><strong>${esc(c.resourceKind)}</strong> (${esc(c.spec)}) — est. $${esc(c.estimatedMonthlyUsd)}/mo</span>
-            </label>`
-            )
+              <span>
+                <strong>${esc(c.resourceKind)}</strong> (${esc(c.spec)}) — est. $${esc(c.estimatedMonthlyUsd)}/mo
+                ${roles}
+              </span>
+            </label>`;
+            })
             .join('')}
         </div>
       `

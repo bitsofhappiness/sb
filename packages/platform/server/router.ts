@@ -12,6 +12,7 @@ import { VertexLlmClient } from './agent/llmClient';
 import { Planner } from './agent/planner';
 import { CostApprovalLog } from './agent/costApprovalLog';
 import { McpProvisioner } from './mcp/provisioner';
+import { IamGranter } from './mcp/iamGranter';
 import { registerPlatformApiRoutes } from './routes/platformApi';
 
 export interface BuildServerOptions {
@@ -64,6 +65,7 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
   const planner = new Planner(new VertexLlmClient({ resolveConfig: resolveLlmConfig }));
   const approvalLog = new CostApprovalLog(repoRoot, signingSecret);
   const provisioner = new McpProvisioner(approvalLog);
+  const iamGranter = new IamGranter(approvalLog);
 
   // Unauthenticated platform liveness/readiness probe for Cloud Run
   app.get('/__healthz', async () => {
@@ -87,6 +89,7 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
         planner,
         approvalLog,
         provisioner,
+        iamGranter,
       });
     },
     { prefix: '/__api/platform' }

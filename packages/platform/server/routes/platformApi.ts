@@ -11,6 +11,7 @@ import { CodingAgent } from '../agent/builder';
 import { VertexLlmClient } from '../agent/llmClient';
 import { CostApprovalLog } from '../agent/costApprovalLog';
 import { McpProvisioner } from '../mcp/provisioner';
+import { IamGranter } from '../mcp/iamGranter';
 import { redactText } from '../redact';
 import type { CostApprovalEntry, RepoConfig } from '../types';
 
@@ -23,6 +24,7 @@ export interface PlatformDependencies {
   planner: Planner;
   approvalLog: CostApprovalLog;
   provisioner: McpProvisioner;
+  iamGranter: IamGranter;
 }
 
 const DEFAULT_REPO_CONFIG: RepoConfig = {
@@ -44,7 +46,16 @@ export async function registerPlatformApiRoutes(
   app: FastifyInstance,
   deps: PlatformDependencies
 ): Promise<void> {
-  const { secretStore, gitEngine, jobTracker, deployer, planner, approvalLog, provisioner } = deps;
+  const {
+    secretStore,
+    gitEngine,
+    jobTracker,
+    deployer,
+    planner,
+    approvalLog,
+    provisioner,
+    iamGranter,
+  } = deps;
 
   app.get('/settings', async () => {
     const [config, gitToken, adminHash] = await Promise.all([
@@ -176,6 +187,7 @@ export async function registerPlatformApiRoutes(
           resourceKind: action.resourceKind,
           spec: action.spec,
           estimatedMonthlyUsd: action.estimatedMonthlyUsd,
+          requiredRoles: action.requiredRoles,
         });
         action.approvalId = entry.approvalId;
         approvals.push(entry);
@@ -228,6 +240,20 @@ export async function registerPlatformApiRoutes(
         jobTracker.emit(job.jobId, 'CODING', `Preparing workspace for brief ${brief.briefId}...`);
 
         for (const action of brief.costActions) {
+          const iam = await iamGranter.ensureApprovedRoles(brief.briefId, action);
+          if (iam.granted.length > 0) {
+            jobTracker.emit(
+              job.jobId,
+              'CODING',
+              `[IAM] ${iam.simulated ? 'Simulated grant' : 'Granted'} ${iam.granted.join(', ')} (approval ${action.approvalId})`
+            );
+          } else if (iam.alreadyBound.length > 0) {
+            jobTracker.emit(
+              job.jobId,
+              'CODING',
+              `[IAM] Already bound: ${iam.alreadyBound.join(', ')}`
+            );
+          }
           const prov = await provisioner.provisionApprovedResource(brief.briefId, action);
           jobTracker.emit(job.jobId, 'CODING', `MCP (${prov.status}): ${prov.details}`);
         }

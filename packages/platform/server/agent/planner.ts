@@ -12,30 +12,56 @@ const COST_KEYWORDS: Array<{
   resourceKind: string;
   spec: string;
   estimatedMonthlyUsd: number;
+  requiredRoles: string[];
 }> = [
   {
     regex: /\b(postgres|postgresql|cloud\s*sql|mysql|sql\s*database)\b/i,
     resourceKind: 'cloud_sql_postgres',
     spec: 'db-f1-micro, us-central1',
     estimatedMonthlyUsd: 10,
+    requiredRoles: ['roles/cloudsql.admin'],
   },
   {
     regex: /\b(redis|memorystore|cache)\b/i,
     resourceKind: 'memorystore_redis',
     spec: 'Basic 1GB, us-central1',
     estimatedMonthlyUsd: 35,
+    requiredRoles: ['roles/redis.admin'],
   },
   {
     regex: /\b(firestore|nosql|document\s*db)\b/i,
     resourceKind: 'firestore_native',
     spec: 'nam5 multi-region (usage-based)',
     estimatedMonthlyUsd: 5,
+    requiredRoles: ['roles/datastore.user'],
   },
   {
     regex: /\b(storage\s*bucket|gcs|file\s*upload|image\s*upload|cloud\s*storage)\b/i,
     resourceKind: 'cloud_storage_bucket',
     spec: 'Standard regional bucket',
     estimatedMonthlyUsd: 2,
+    requiredRoles: ['roles/storage.admin'],
+  },
+  {
+    regex: /\b(bigquery|data\s*warehouse|analytics\s*warehouse)\b/i,
+    resourceKind: 'bigquery_dataset',
+    spec: 'Multi-region US dataset (usage-based)',
+    estimatedMonthlyUsd: 5,
+    requiredRoles: ['roles/bigquery.admin'],
+  },
+  {
+    regex: /\b(pub\/?sub|message\s*queue|event\s*bus)\b/i,
+    resourceKind: 'pubsub_topic',
+    spec: 'Topic + pull subscription (usage-based)',
+    estimatedMonthlyUsd: 1,
+    requiredRoles: ['roles/pubsub.admin'],
+  },
+  {
+    regex: /\b(cloud\s*tasks|task\s*queue|background\s*jobs?)\b/i,
+    resourceKind: 'cloud_tasks_queue',
+    spec: 'Regional queue (usage-based)',
+    estimatedMonthlyUsd: 1,
+    requiredRoles: ['roles/cloudtasks.admin'],
   },
 ];
 
@@ -125,6 +151,7 @@ export class Planner {
             resourceKind: candidate.resourceKind,
             spec: candidate.spec,
             estimatedMonthlyUsd: candidate.estimatedMonthlyUsd,
+            requiredRoles: candidate.requiredRoles,
           });
         }
       }
