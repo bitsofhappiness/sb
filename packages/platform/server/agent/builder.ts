@@ -10,8 +10,8 @@ import type { ConversationContent, ILlmClient, ToolDeclaration } from './llmClie
 
 const execFileAsync = promisify(execFile);
 
-export const MAX_AGENT_ITERATIONS = 5;
-export const MAX_TOOL_TURNS = 24;
+export const MAX_AGENT_ITERATIONS = 10;
+export const MAX_TOOL_TURNS = 100;
 
 export interface BuilderToolResult {
   ok: boolean;
