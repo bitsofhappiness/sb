@@ -148,6 +148,8 @@
       $('setting-repo-url').value = s.repoUrl || '';
       $('setting-default-branch').value = s.defaultBranch || 'main';
       $('setting-upstream-url').value = s.upstreamUrl || '';
+      $('setting-gemini-model').value = s.geminiModel || 'gemini-3.5-flash-lite';
+      $('setting-vertex-location').value = s.vertexLocation || 'global';
       $('token-status').textContent = s.hasGitToken ? 'A GitHub token is currently saved in Secret Manager.' : '';
       $('rotation-banner').classList.toggle('hidden', !s.mustRotatePassword);
     } catch (err) {
@@ -272,6 +274,8 @@
           repoUrl: $('setting-repo-url').value.trim(),
           defaultBranch: $('setting-default-branch').value.trim() || 'main',
           upstreamUrl: $('setting-upstream-url').value.trim(),
+          geminiModel: $('setting-gemini-model').value.trim() || 'gemini-3.5-flash-lite',
+          vertexLocation: $('setting-vertex-location').value.trim() || 'global',
           gitToken: $('setting-git-token').value.trim() || undefined,
         }),
       });

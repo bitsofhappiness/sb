@@ -55,15 +55,21 @@ interface GeminiResponse {
   }>;
 }
 
+export interface LlmRuntimeConfig {
+  model?: string;
+  location?: string;
+}
+
 /**
  * Production Vertex AI / Gemini client using GoogleAuth (ADC on Cloud Run) with optional
  * GEMINI_API_KEY fallback for local testing. Never receives Git tokens or secrets.
  */
 export class VertexLlmClient implements ILlmClient {
   private readonly projectId: string | undefined;
-  private readonly location: string;
-  private readonly model: string;
+  private readonly defaultLocation: string;
+  private readonly defaultModel: string;
   private readonly apiKey: string | undefined;
+  private readonly resolveConfig?: () => Promise<LlmRuntimeConfig>;
   private readonly auth: GoogleAuth;
 
   constructor(options?: {
@@ -72,18 +78,28 @@ export class VertexLlmClient implements ILlmClient {
     location?: string;
     model?: string;
     apiKey?: string;
+    resolveConfig?: () => Promise<LlmRuntimeConfig>;
   }) {
     this.projectId = options?.projectId ?? process.env.GOOGLE_CLOUD_PROJECT;
-    this.location =
+    this.defaultLocation =
       options?.location ??
       process.env.VERTEX_AI_LOCATION ??
       options?.region ??
       'global';
-    this.model = options?.model ?? process.env.GEMINI_MODEL ?? 'gemini-2.5-flash';
+    this.defaultModel = options?.model ?? process.env.GEMINI_MODEL ?? 'gemini-3.5-flash-lite';
     this.apiKey = options?.apiKey ?? process.env.GEMINI_API_KEY;
+    this.resolveConfig = options?.resolveConfig;
     this.auth = new GoogleAuth({
       scopes: ['https://www.googleapis.com/auth/cloud-platform'],
     });
+  }
+
+  private async getTarget(): Promise<{ location: string; model: string }> {
+    const runtime = this.resolveConfig ? await this.resolveConfig() : undefined;
+    return {
+      location: runtime?.location?.trim() || this.defaultLocation,
+      model: runtime?.model?.trim() || this.defaultModel,
+    };
   }
 
   private isConfigured(): boolean {
@@ -91,6 +107,7 @@ export class VertexLlmClient implements ILlmClient {
   }
 
   private async callEndpoint(body: Record<string, unknown>): Promise<GeminiResponse> {
+    const { location, model } = await this.getTarget();
     let endpoint: string;
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -98,10 +115,10 @@ export class VertexLlmClient implements ILlmClient {
 
     if (this.projectId) {
       const host =
-        this.location === 'global'
+        location === 'global'
           ? 'aiplatform.googleapis.com'
-          : `${this.location}-aiplatform.googleapis.com`;
-      endpoint = `https://${host}/v1/projects/${this.projectId}/locations/${this.location}/publishers/google/models/${this.model}:generateContent`;
+          : `${location}-aiplatform.googleapis.com`;
+      endpoint = `https://${host}/v1/projects/${this.projectId}/locations/${location}/publishers/google/models/${model}:generateContent`;
       const client = await this.auth.getClient();
       const tokenResp = await client.getAccessToken();
       const token = typeof tokenResp === 'string' ? tokenResp : tokenResp?.token;
@@ -110,7 +127,7 @@ export class VertexLlmClient implements ILlmClient {
       }
       headers.Authorization = `Bearer ${token}`;
     } else if (this.apiKey) {
-      endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${this.model}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
+      endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
     } else {
       throw new Error('LLM_NOT_CONFIGURED: Set GOOGLE_CLOUD_PROJECT or GEMINI_API_KEY.');
     }

@@ -3,9 +3,13 @@ set -euo pipefail
 
 MODE="${1:-full}"
 PROJECT_ID="${GOOGLE_CLOUD_PROJECT:?Set GOOGLE_CLOUD_PROJECT}"
+if ! command -v gcloud >/dev/null 2>&1; then
+  echo "Error: gcloud CLI not found. Run this in Google Cloud Shell or install Google Cloud SDK (e.g. brew install --cask google-cloud-sdk)." >&2
+  exit 1
+fi
 REGION="${CLOUD_RUN_REGION:-${GOOGLE_CLOUD_REGION:-us-central1}}"
 SERVICE_NAME="${SERVICE_NAME:-ai-site-builder}"
-GEMINI_MODEL="${GEMINI_MODEL:-gemini-2.5-flash}"
+GEMINI_MODEL="${GEMINI_MODEL:-gemini-3.5-flash-lite}"
 VERTEX_AI_LOCATION="${VERTEX_AI_LOCATION:-global}"
 ARTIFACT_REPO="${ARTIFACT_REGISTRY_REPO:-cloud-run-source-deploy}"
 STAGING_BUCKET="${BUILD_STAGING_BUCKET:-${PROJECT_ID}-site-builder-builds}"

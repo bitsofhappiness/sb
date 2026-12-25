@@ -44,10 +44,24 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
     await options.secretStore.putNewVersion(SECRET_NAMES.COST_SIGNING_SECRET, signingSecret);
   }
 
+  const resolveLlmConfig = async () => {
+    const raw = await options.secretStore.getLatest(SECRET_NAMES.REPO_CONFIG);
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as { geminiModel?: string; vertexLocation?: string };
+      return {
+        model: parsed.geminiModel,
+        location: parsed.vertexLocation,
+      };
+    } catch {
+      return {};
+    }
+  };
+
   const gitEngine = new GitEngine();
   const jobTracker = new JobTracker(options.secretStore);
   const deployer = new CloudBuildDeployer();
-  const planner = new Planner(new VertexLlmClient());
+  const planner = new Planner(new VertexLlmClient({ resolveConfig: resolveLlmConfig }));
   const approvalLog = new CostApprovalLog(repoRoot, signingSecret);
   const provisioner = new McpProvisioner(approvalLog);
 

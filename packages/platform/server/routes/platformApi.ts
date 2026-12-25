@@ -56,13 +56,22 @@ export async function registerPlatformApiRoutes(
       repoUrl: config.repoUrl,
       defaultBranch: config.defaultBranch,
       upstreamUrl: config.upstreamUrl ?? '',
+      geminiModel: config.geminiModel || process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+      vertexLocation: config.vertexLocation || process.env.VERTEX_AI_LOCATION || 'global',
       hasGitToken: Boolean(gitToken),
       mustRotatePassword: !adminHash,
     };
   });
 
   app.put<{
-    Body: { repoUrl?: string; defaultBranch?: string; upstreamUrl?: string; gitToken?: string };
+    Body: {
+      repoUrl?: string;
+      defaultBranch?: string;
+      upstreamUrl?: string;
+      gitToken?: string;
+      geminiModel?: string;
+      vertexLocation?: string;
+    };
   }>('/settings', async (req) => {
     const body = req.body ?? {};
     const updatedKeys: string[] = [];
@@ -70,7 +79,9 @@ export async function registerPlatformApiRoutes(
     if (
       body.repoUrl !== undefined ||
       body.defaultBranch !== undefined ||
-      body.upstreamUrl !== undefined
+      body.upstreamUrl !== undefined ||
+      body.geminiModel !== undefined ||
+      body.vertexLocation !== undefined
     ) {
       const current = await getRepoConfig(secretStore);
       const next: RepoConfig = {
@@ -81,11 +92,20 @@ export async function registerPlatformApiRoutes(
             : current.defaultBranch,
         upstreamUrl:
           body.upstreamUrl !== undefined ? body.upstreamUrl.trim() : current.upstreamUrl,
+        geminiModel:
+          body.geminiModel !== undefined ? body.geminiModel.trim() : current.geminiModel,
+        vertexLocation:
+          body.vertexLocation !== undefined
+            ? body.vertexLocation.trim()
+            : current.vertexLocation,
       };
       await secretStore.putNewVersion(SECRET_NAMES.REPO_CONFIG, JSON.stringify(next));
+      secretStore.evict(SECRET_NAMES.REPO_CONFIG);
       if (body.repoUrl !== undefined) updatedKeys.push('repoUrl');
       if (body.defaultBranch !== undefined) updatedKeys.push('defaultBranch');
       if (body.upstreamUrl !== undefined) updatedKeys.push('upstreamUrl');
+      if (body.geminiModel !== undefined) updatedKeys.push('geminiModel');
+      if (body.vertexLocation !== undefined) updatedKeys.push('vertexLocation');
     }
 
     if (body.gitToken !== undefined && body.gitToken.trim().length > 0) {
@@ -217,7 +237,18 @@ export async function registerPlatformApiRoutes(
           await gitEngine.cloneRepo(config.repoUrl, workspaceDir, config.defaultBranch, token);
           await gitEngine.createBranch(workspaceDir, job.branch);
 
-          const agent = new CodingAgent(workspaceDir, new VertexLlmClient());
+          const agent = new CodingAgent(
+            workspaceDir,
+            new VertexLlmClient({
+              resolveConfig: async () => {
+                const latest = await getRepoConfig(secretStore);
+                return {
+                  model: latest.geminiModel,
+                  location: latest.vertexLocation,
+                };
+              },
+            })
+          );
           jobTracker.emit(job.jobId, 'TESTING', 'Running autonomous coding & verification loop...');
           const res = await agent.executeBrief(brief, approvalLog, (msg) =>
             jobTracker.emit(job.jobId, 'TESTING', msg)

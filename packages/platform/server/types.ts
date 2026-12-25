@@ -93,6 +93,8 @@ export interface RepoConfig {
   repoUrl: string;
   defaultBranch: string;
   upstreamUrl?: string;
+  geminiModel?: string;
+  vertexLocation?: string;
 }
 
 export interface LastCommitState {
