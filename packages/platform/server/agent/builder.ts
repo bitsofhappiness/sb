@@ -129,18 +129,40 @@ export class CodingAgent {
     }
     const { stdout, stderr } = await execFileAsync('npm', ['install', packageName, '--save'], {
       cwd: this.workspaceRoot,
+      env: { ...process.env, NODE_ENV: 'development' },
       maxBuffer: 10 * 1024 * 1024,
     });
     return { ok: true, output: redactText(`${stdout}\n${stderr}`.trim()) };
   }
 
+  private async ensureDependencies(): Promise<void> {
+    const tscBin = path.join(this.workspaceRoot, 'node_modules', '.bin', 'tsc');
+    try {
+      await fs.access(tscBin);
+      return;
+    } catch {
+      // Install both dependencies and devDependencies (tsc, eslint) even when container runs NODE_ENV=production.
+      await execFileAsync(
+        'sh',
+        ['-c', 'npm ci --include=dev || npm install --include=dev'],
+        {
+          cwd: this.workspaceRoot,
+          env: { ...process.env, NODE_ENV: 'development' },
+          maxBuffer: 10 * 1024 * 1024,
+        }
+      );
+    }
+  }
+
   async runChecks(): Promise<BuilderToolResult> {
     try {
+      await this.ensureDependencies();
       const { stdout, stderr } = await execFileAsync(
         'sh',
         ['-c', 'npm run build && npm run lint && npm test'],
         {
           cwd: this.workspaceRoot,
+          env: { ...process.env, NODE_ENV: 'development' },
           maxBuffer: 10 * 1024 * 1024,
         }
       );
@@ -242,6 +264,7 @@ export class CodingAgent {
     if (this.llm) {
       const systemPrompt = [
         'You are the autonomous AI Site Builder coding agent and a specialist Google Cloud Platform (GCP) engineer.',
+        'HARD CONSTRAINT: This repository is a fixed Node.js (TypeScript) + Fastify monolith. Never switch languages, runtimes, or frameworks (do not propose or scaffold Python, Go, Next.js, or separate frontend apps); build strictly inside the existing src/ structure.',
         'Design and implement solutions primarily using GCP-native resources and official Google Cloud SDKs (Cloud Run, Firestore, Cloud SQL, AlloyDB, Spanner, Memorystore/Redis, Cloud Storage, BigQuery, Pub/Sub, Cloud Tasks, Secret Manager, and Vertex AI) rather than third-party SaaS alternatives.',
         'Use environment variables for service config and rely on Application Default Credentials (ADC) on Cloud Run — never hardcode secrets or tokens.',
         'Implement the approved BuildBrief cleanly by editing files ONLY inside src/ (never modify protected platform files, Dockerfile, app.json, deploy.sh, .agentignore, .github/workflows/, or .ai/cost-approvals.jsonl).',
