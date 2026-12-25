@@ -227,8 +227,12 @@ export async function registerPlatformApiRoutes(
       }
     }
 
-    const job = jobTracker.createJob(brief.briefId, brief.summary);
-    planner.markConsumed(brief.briefId);
+    const approvedBrief = {
+      ...brief,
+      costActions: brief.costActions.map((ca) => ({ ...ca })),
+    };
+    const job = jobTracker.createJob(approvedBrief.briefId, approvedBrief.summary);
+    planner.markConsumed(approvedBrief.briefId);
 
     // Run build pipeline asynchronously with SSE progress updates
     void (async () => {
@@ -237,10 +241,10 @@ export async function registerPlatformApiRoutes(
         const token = await secretStore.getLatest(SECRET_NAMES.GIT_TOKEN);
         const workspaceDir = path.join(os.tmpdir(), 'workspaces', job.jobId);
 
-        jobTracker.emit(job.jobId, 'CODING', `Preparing workspace for brief ${brief.briefId}...`);
+        jobTracker.emit(job.jobId, 'CODING', `Preparing workspace for brief ${approvedBrief.briefId}...`);
 
-        for (const action of brief.costActions) {
-          const iam = await iamGranter.ensureApprovedRoles(brief.briefId, action);
+        for (const action of approvedBrief.costActions) {
+          const iam = await iamGranter.ensureApprovedRoles(approvedBrief.briefId, action);
           if (iam.granted.length > 0) {
             jobTracker.emit(
               job.jobId,
@@ -254,7 +258,7 @@ export async function registerPlatformApiRoutes(
               `[IAM] Already bound: ${iam.alreadyBound.join(', ')}`
             );
           }
-          const prov = await provisioner.provisionApprovedResource(brief.briefId, action);
+          const prov = await provisioner.provisionApprovedResource(approvedBrief.briefId, action);
           jobTracker.emit(job.jobId, 'CODING', `MCP (${prov.status}): ${prov.details}`);
         }
 
@@ -276,7 +280,7 @@ export async function registerPlatformApiRoutes(
             })
           );
           jobTracker.emit(job.jobId, 'TESTING', 'Running autonomous coding & verification loop...');
-          const res = await agent.executeBrief(brief, approvalLog, (msg) =>
+          const res = await agent.executeBrief(approvedBrief, approvalLog, (msg) =>
             jobTracker.emit(job.jobId, 'TESTING', msg)
           );
           if (!res.passed) {
@@ -291,8 +295,8 @@ export async function registerPlatformApiRoutes(
             workspaceDir,
             job.branch,
             `origin/${config.defaultBranch}`,
-            brief.summary,
-            brief.briefId,
+            approvedBrief.summary,
+            approvedBrief.briefId,
             token
           );
           jobTracker.markCommit(job.jobId, sha);

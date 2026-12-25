@@ -63,6 +63,27 @@ const COST_KEYWORDS: Array<{
     estimatedMonthlyUsd: 1,
     requiredRoles: ['roles/cloudtasks.admin'],
   },
+  {
+    regex: /\b(spanner)\b/i,
+    resourceKind: 'spanner',
+    spec: '100 processing units, regional',
+    estimatedMonthlyUsd: 65,
+    requiredRoles: ['roles/spanner.admin'],
+  },
+  {
+    regex: /\b(alloy\s*db)\b/i,
+    resourceKind: 'alloydb',
+    spec: 'Primary cluster, us-central1',
+    estimatedMonthlyUsd: 120,
+    requiredRoles: ['roles/alloydb.admin'],
+  },
+  {
+    regex: /\b(compute\s*engine|virtual\s*machine|\bvm\b|gce)\b/i,
+    resourceKind: 'compute_engine',
+    spec: 'e2-micro, us-central1',
+    estimatedMonthlyUsd: 7,
+    requiredRoles: ['roles/compute.instanceAdmin.v1'],
+  },
 ];
 
 export class Planner {

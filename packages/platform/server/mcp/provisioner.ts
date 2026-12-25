@@ -3,9 +3,29 @@ import type { BuildBriefCostAction } from '../types';
 import type { CostApprovalLog } from '../agent/costApprovalLog';
 import { redactText } from '../redact';
 
+export const OFFICIAL_GCP_MCP_ENDPOINTS: Readonly<Record<string, string>> = {
+  // Compute
+  cloud_run: 'https://run.googleapis.com/mcp',
+  compute_engine: 'https://compute.googleapis.com/mcp',
+  // Databases
+  cloud_sql_postgres: 'https://sqladmin.googleapis.com/mcp',
+  cloud_sql_mysql: 'https://sqladmin.googleapis.com/mcp',
+  alloydb: 'https://alloydb.googleapis.com/mcp',
+  firestore_native: 'https://firestore.googleapis.com/mcp',
+  spanner: 'https://spanner.googleapis.com/mcp',
+  // Caching
+  memorystore_redis: 'https://redis.googleapis.com/mcp',
+  // Storage & Analytics
+  cloud_storage_bucket: 'https://storage.googleapis.com/mcp',
+  bigquery_dataset: 'https://bigquery.googleapis.com/mcp',
+  // Messaging
+  pubsub_topic: 'https://pubsub.googleapis.com/mcp',
+};
+
 export interface ProvisionResult {
   resourceKind: string;
   spec: string;
+  endpoint: string;
   status: 'PROVISIONED' | 'SIMULATED';
   details: string;
   rawResult?: unknown;
@@ -27,15 +47,31 @@ interface JsonRpcResponse {
   };
 }
 
+interface EndpointSession {
+  sessionId: string | null;
+  initialized: boolean;
+  tools: McpToolInfo[] | null;
+}
+
 /**
- * Authenticated MCP Streamable HTTP JSON-RPC 2.0 client for provisioning Google Cloud resources.
+ * Resolves the official Google Cloud managed remote MCP endpoint for a resource kind.
+ * Uses GCP_MCP_SERVER_URL as an override only when explicitly configured.
+ */
+export function resolveGcpMcpEndpoint(resourceKind: string): string | null {
+  if (process.env.GCP_MCP_SERVER_URL) {
+    return process.env.GCP_MCP_SERVER_URL;
+  }
+  return OFFICIAL_GCP_MCP_ENDPOINTS[resourceKind] ?? null;
+}
+
+/**
+ * Authenticated MCP Streamable HTTP JSON-RPC 2.0 client targeting Google Cloud's official
+ * managed remote MCP servers (https://<service>.googleapis.com/mcp).
  * Enforces signed approval verification in .ai/cost-approvals.jsonl before executing any cost action.
  */
 export class McpProvisioner {
   private readonly auth: GoogleAuth;
-  private sessionId: string | null = null;
-  private initialized = false;
-  private cachedTools: McpToolInfo[] | null = null;
+  private sessions = new Map<string, EndpointSession>();
 
   constructor(private readonly approvalLog: CostApprovalLog) {
     this.auth = new GoogleAuth({
@@ -43,14 +79,24 @@ export class McpProvisioner {
     });
   }
 
+  private getSession(endpoint: string): EndpointSession {
+    let session = this.sessions.get(endpoint);
+    if (!session) {
+      session = { sessionId: null, initialized: false, tools: null };
+      this.sessions.set(endpoint, session);
+    }
+    return session;
+  }
+
   private async getAuthHeaders(endpoint: string): Promise<Record<string, string>> {
+    const session = this.getSession(endpoint);
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
     };
 
-    if (this.sessionId) {
-      headers['Mcp-Session-Id'] = this.sessionId;
+    if (session.sessionId) {
+      headers['Mcp-Session-Id'] = session.sessionId;
     }
 
     const staticToken = process.env.MCP_AUTH_TOKEN;
@@ -59,19 +105,13 @@ export class McpProvisioner {
       return headers;
     }
 
-    if (process.env.GOOGLE_CLOUD_PROJECT || endpoint.includes('.googleapis.com') || endpoint.includes('.run.app')) {
-      try {
-        const client = await this.auth.getClient();
-        const tokenResp = await client.getAccessToken();
-        const token = typeof tokenResp === 'string' ? tokenResp : tokenResp?.token;
-        if (token) {
-          headers.Authorization = `Bearer ${token}`;
-        }
-      } catch {
-        // Proceed without token if ADC is unavailable (e.g. local unsecured MCP server).
-      }
+    const client = await this.auth.getClient();
+    const tokenResp = await client.getAccessToken();
+    const token = typeof tokenResp === 'string' ? tokenResp : tokenResp?.token;
+    if (!token) {
+      throw new Error(`MCP_AUTH_ERROR: Unable to acquire ADC access token for ${endpoint}`);
     }
-
+    headers.Authorization = `Bearer ${token}`;
     return headers;
   }
 
@@ -80,6 +120,7 @@ export class McpProvisioner {
     payload: Record<string, unknown>,
     expectResponse = true
   ): Promise<JsonRpcResponse | null> {
+    const session = this.getSession(endpoint);
     const headers = await this.getAuthHeaders(endpoint);
     const response = await fetch(endpoint, {
       method: 'POST',
@@ -89,12 +130,12 @@ export class McpProvisioner {
 
     const sid = response.headers.get('mcp-session-id');
     if (sid) {
-      this.sessionId = sid;
+      session.sessionId = sid;
     }
 
     if (!response.ok) {
       const body = await response.text().catch(() => '');
-      throw new Error(`MCP_HTTP_ERROR (${response.status}): ${redactText(body)}`);
+      throw new Error(`MCP_HTTP_ERROR (${response.status}) [${endpoint}]: ${redactText(body)}`);
     }
 
     if (!expectResponse || response.status === 202) {
@@ -109,7 +150,7 @@ export class McpProvisioner {
         .split('\n')
         .find((line) => line.startsWith('data:'));
       if (!dataLine) {
-        throw new Error('MCP_PROTOCOL_ERROR: Empty SSE response from MCP server.');
+        throw new Error(`MCP_PROTOCOL_ERROR [${endpoint}]: Empty SSE response from MCP server.`);
       }
       rpc = JSON.parse(dataLine.slice(5).trim()) as JsonRpcResponse;
     } else {
@@ -117,14 +158,17 @@ export class McpProvisioner {
     }
 
     if (rpc.error) {
-      throw new Error(`MCP_RPC_ERROR (${rpc.error.code}): ${redactText(rpc.error.message)}`);
+      throw new Error(
+        `MCP_RPC_ERROR (${rpc.error.code}) [${endpoint}]: ${redactText(rpc.error.message)}`
+      );
     }
 
     return rpc;
   }
 
   private async ensureInitialized(endpoint: string): Promise<void> {
-    if (this.initialized) return;
+    const session = this.getSession(endpoint);
+    if (session.initialized) return;
 
     await this.sendRpc(endpoint, {
       jsonrpc: '2.0',
@@ -149,13 +193,12 @@ export class McpProvisioner {
       false
     );
 
-    this.initialized = true;
+    session.initialized = true;
   }
 
-  async listTools(): Promise<McpToolInfo[]> {
-    const endpoint = process.env.GCP_MCP_SERVER_URL;
-    if (!endpoint) return [];
-    if (this.cachedTools) return this.cachedTools;
+  async listTools(endpoint: string): Promise<McpToolInfo[]> {
+    const session = this.getSession(endpoint);
+    if (session.tools) return session.tools;
 
     await this.ensureInitialized(endpoint);
     const rpc = await this.sendRpc(endpoint, {
@@ -166,7 +209,7 @@ export class McpProvisioner {
     });
 
     const tools = (rpc?.result?.tools as McpToolInfo[] | undefined) ?? [];
-    this.cachedTools = tools;
+    session.tools = tools;
     return tools;
   }
 
@@ -186,20 +229,34 @@ export class McpProvisioner {
       );
     }
 
-    const endpoint = process.env.GCP_MCP_SERVER_URL;
+    const endpoint = resolveGcpMcpEndpoint(action.resourceKind);
     if (!endpoint) {
       return {
         resourceKind: action.resourceKind,
         spec: action.spec,
+        endpoint: 'none',
         status: 'SIMULATED',
-        details: `Verified approval ${action.approvalId}. Set GCP_MCP_SERVER_URL to dispatch live MCP JSON-RPC calls.`,
+        details: `No official Google MCP endpoint mapped for ${action.resourceKind} (approval ${action.approvalId}).`,
+      };
+    }
+
+    if (!process.env.GOOGLE_CLOUD_PROJECT && !process.env.MCP_AUTH_TOKEN) {
+      return {
+        resourceKind: action.resourceKind,
+        spec: action.spec,
+        endpoint,
+        status: 'SIMULATED',
+        details: `Local mode: verified approval ${action.approvalId}. On Cloud Run this dispatches to ${endpoint}.`,
       };
     }
 
     await this.ensureInitialized(endpoint);
-    const tools = await this.listTools();
+    const tools = await this.listTools(endpoint);
     const expectedName = `provision_${action.resourceKind}`;
-    const matchingTool = tools.find((t) => t.name === expectedName)?.name ?? expectedName;
+    const matchingTool =
+      tools.find((t) => t.name === expectedName)?.name ??
+      tools.find((t) => /create|provision/i.test(t.name))?.name ??
+      expectedName;
 
     const rpc = await this.sendRpc(endpoint, {
       jsonrpc: '2.0',
@@ -220,8 +277,9 @@ export class McpProvisioner {
     return {
       resourceKind: action.resourceKind,
       spec: action.spec,
+      endpoint,
       status: 'PROVISIONED',
-      details: `Dispatched ${matchingTool} via MCP (approval ${action.approvalId}).`,
+      details: `Dispatched ${matchingTool} to ${endpoint} (approval ${action.approvalId}).`,
       rawResult: rpc?.result,
     };
   }

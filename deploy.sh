@@ -56,6 +56,7 @@ prepare_infra() {
     "roles/artifactregistry.writer"
     "roles/secretmanager.admin"
     "roles/aiplatform.user"
+    "roles/mcp.toolUser"
     "roles/storage.admin"
     "roles/logging.logWriter"
     "roles/serviceusage.serviceUsageConsumer"
