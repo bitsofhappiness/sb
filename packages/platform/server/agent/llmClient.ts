@@ -61,7 +61,7 @@ interface GeminiResponse {
  */
 export class VertexLlmClient implements ILlmClient {
   private readonly projectId: string | undefined;
-  private readonly region: string;
+  private readonly location: string;
   private readonly model: string;
   private readonly apiKey: string | undefined;
   private readonly auth: GoogleAuth;
@@ -69,11 +69,16 @@ export class VertexLlmClient implements ILlmClient {
   constructor(options?: {
     projectId?: string;
     region?: string;
+    location?: string;
     model?: string;
     apiKey?: string;
   }) {
     this.projectId = options?.projectId ?? process.env.GOOGLE_CLOUD_PROJECT;
-    this.region = options?.region ?? process.env.CLOUD_RUN_REGION ?? 'us-central1';
+    this.location =
+      options?.location ??
+      process.env.VERTEX_AI_LOCATION ??
+      options?.region ??
+      'global';
     this.model = options?.model ?? process.env.GEMINI_MODEL ?? 'gemini-2.5-flash';
     this.apiKey = options?.apiKey ?? process.env.GEMINI_API_KEY;
     this.auth = new GoogleAuth({
@@ -92,7 +97,11 @@ export class VertexLlmClient implements ILlmClient {
     };
 
     if (this.projectId) {
-      endpoint = `https://${this.region}-aiplatform.googleapis.com/v1/projects/${this.projectId}/locations/${this.region}/publishers/google/models/${this.model}:generateContent`;
+      const host =
+        this.location === 'global'
+          ? 'aiplatform.googleapis.com'
+          : `${this.location}-aiplatform.googleapis.com`;
+      endpoint = `https://${host}/v1/projects/${this.projectId}/locations/${this.location}/publishers/google/models/${this.model}:generateContent`;
       const client = await this.auth.getClient();
       const tokenResp = await client.getAccessToken();
       const token = typeof tokenResp === 'string' ? tokenResp : tokenResp?.token;
