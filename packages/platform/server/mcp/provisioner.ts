@@ -22,11 +22,35 @@ export const OFFICIAL_GCP_MCP_ENDPOINTS: Readonly<Record<string, string>> = {
   pubsub_topic: 'https://pubsub.googleapis.com/mcp',
 };
 
+const MCP_RETRYABLE_STATUSES: ReadonlySet<number> = new Set([429, 500, 502, 503, 504]);
+const MCP_MAX_RETRIES = 4;
+const MCP_BASE_BACKOFF_MS = 15_000;
+const MCP_MAX_BACKOFF_MS = 30_000;
+const DEFAULT_MIN_MCP_GAP_MS = 15_000;
+
+let lastMcpCallAt = 0;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getMcpRetryDelayMs(attempt: number, retryAfterHeader: string | null): number {
+  if (retryAfterHeader) {
+    const seconds = Number(retryAfterHeader);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(MCP_MAX_BACKOFF_MS, Math.round(seconds * 1000));
+    }
+  }
+  const exp = Math.min(MCP_MAX_BACKOFF_MS, MCP_BASE_BACKOFF_MS * Math.pow(2, attempt));
+  const jitter = Math.floor(Math.random() * 400);
+  return Math.min(MCP_MAX_BACKOFF_MS, exp + jitter);
+}
+
 export interface ProvisionResult {
   resourceKind: string;
   spec: string;
   endpoint: string;
-  status: 'PROVISIONED' | 'SIMULATED';
+  status: 'PROVISIONED' | 'SIMULATED' | 'NEEDS_MANUAL_CONFIG';
   details: string;
   rawResult?: unknown;
 }
@@ -34,6 +58,11 @@ export interface ProvisionResult {
 export interface McpToolInfo {
   name: string;
   description?: string;
+  inputSchema?: {
+    type?: string;
+    properties?: Record<string, unknown>;
+    required?: string[];
+  };
 }
 
 interface JsonRpcResponse {
@@ -65,18 +94,67 @@ export function resolveGcpMcpEndpoint(resourceKind: string): string | null {
 }
 
 /**
+ * Builds only arguments accepted by the discovered MCP tool inputSchema so we never
+ * send unknown custom fields (like approvalId/briefId) to official Google MCP servers.
+ */
+function buildToolArguments(
+  tool: McpToolInfo | undefined,
+  projectId: string | undefined,
+  region: string
+): Record<string, unknown> {
+  const props = tool?.inputSchema?.properties ?? {};
+  const args: Record<string, unknown> = {};
+  if ('parent' in props && projectId) {
+    args.parent = `projects/${projectId}/locations/${region}`;
+  }
+  if ('project' in props && projectId) {
+    args.project = projectId;
+  }
+  if ('projectId' in props && projectId) {
+    args.projectId = projectId;
+  }
+  if ('location' in props) {
+    args.location = region;
+  }
+  if ('region' in props) {
+    args.region = region;
+  }
+  return args;
+}
+
+/**
  * Authenticated MCP Streamable HTTP JSON-RPC 2.0 client targeting Google Cloud's official
  * managed remote MCP servers (https://<service>.googleapis.com/mcp).
- * Enforces signed approval verification in .ai/cost-approvals.jsonl before executing any cost action.
+ * Enforces signed approval verification in .ai/cost-approvals.jsonl before executing any cost action,
+ * plus 15s rate limiting and exponential backoff retries on transient failures.
  */
 export class McpProvisioner {
   private readonly auth: GoogleAuth;
+  private readonly minCallGapMs: number;
   private sessions = new Map<string, EndpointSession>();
 
-  constructor(private readonly approvalLog: CostApprovalLog) {
+  constructor(
+    private readonly approvalLog: CostApprovalLog,
+    options?: { minCallGapMs?: number }
+  ) {
     this.auth = new GoogleAuth({
       scopes: ['https://www.googleapis.com/auth/cloud-platform'],
     });
+    const envGap = process.env.MCP_MIN_GAP_MS ? Number(process.env.MCP_MIN_GAP_MS) : undefined;
+    this.minCallGapMs =
+      options?.minCallGapMs ??
+      (envGap !== undefined && Number.isFinite(envGap) && envGap >= 0
+        ? envGap
+        : DEFAULT_MIN_MCP_GAP_MS);
+  }
+
+  private async waitForCallGap(): Promise<void> {
+    if (this.minCallGapMs <= 0) return;
+    const elapsed = Date.now() - lastMcpCallAt;
+    if (elapsed < this.minCallGapMs) {
+      await sleep(this.minCallGapMs - elapsed);
+    }
+    lastMcpCallAt = Date.now();
   }
 
   private getSession(endpoint: string): EndpointSession {
@@ -121,49 +199,62 @@ export class McpProvisioner {
     expectResponse = true
   ): Promise<JsonRpcResponse | null> {
     const session = this.getSession(endpoint);
-    const headers = await this.getAuthHeaders(endpoint);
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    });
+    let lastError: Error | null = null;
 
-    const sid = response.headers.get('mcp-session-id');
-    if (sid) {
-      session.sessionId = sid;
-    }
+    for (let attempt = 0; attempt <= MCP_MAX_RETRIES; attempt++) {
+      await this.waitForCallGap();
+      const headers = await this.getAuthHeaders(endpoint);
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
 
-    if (!response.ok) {
-      const body = await response.text().catch(() => '');
-      throw new Error(`MCP_HTTP_ERROR (${response.status}) [${endpoint}]: ${redactText(body)}`);
-    }
-
-    if (!expectResponse || response.status === 202) {
-      return null;
-    }
-
-    const contentType = response.headers.get('content-type') ?? '';
-    let rpc: JsonRpcResponse;
-    if (contentType.includes('text/event-stream')) {
-      const text = await response.text();
-      const dataLine = text
-        .split('\n')
-        .find((line) => line.startsWith('data:'));
-      if (!dataLine) {
-        throw new Error(`MCP_PROTOCOL_ERROR [${endpoint}]: Empty SSE response from MCP server.`);
+      const sid = response.headers.get('mcp-session-id');
+      if (sid) {
+        session.sessionId = sid;
       }
-      rpc = JSON.parse(dataLine.slice(5).trim()) as JsonRpcResponse;
-    } else {
-      rpc = (await response.json()) as JsonRpcResponse;
+
+      if (!response.ok) {
+        const body = await response.text().catch(() => '');
+        const err = new Error(`MCP_HTTP_ERROR (${response.status}) [${endpoint}]: ${redactText(body)}`);
+        lastError = err;
+        if (!MCP_RETRYABLE_STATUSES.has(response.status) || attempt === MCP_MAX_RETRIES) {
+          throw err;
+        }
+        await sleep(getMcpRetryDelayMs(attempt, response.headers.get('retry-after')));
+        continue;
+      }
+
+      if (!expectResponse || response.status === 202) {
+        return null;
+      }
+
+      const contentType = response.headers.get('content-type') ?? '';
+      let rpc: JsonRpcResponse;
+      if (contentType.includes('text/event-stream')) {
+        const text = await response.text();
+        const dataLine = text
+          .split('\n')
+          .find((line) => line.startsWith('data:'));
+        if (!dataLine) {
+          throw new Error(`MCP_PROTOCOL_ERROR [${endpoint}]: Empty SSE response from MCP server.`);
+        }
+        rpc = JSON.parse(dataLine.slice(5).trim()) as JsonRpcResponse;
+      } else {
+        rpc = (await response.json()) as JsonRpcResponse;
+      }
+
+      if (rpc.error) {
+        throw new Error(
+          `MCP_RPC_ERROR (${rpc.error.code}) [${endpoint}]: ${redactText(rpc.error.message)}`
+        );
+      }
+
+      return rpc;
     }
 
-    if (rpc.error) {
-      throw new Error(
-        `MCP_RPC_ERROR (${rpc.error.code}) [${endpoint}]: ${redactText(rpc.error.message)}`
-      );
-    }
-
-    return rpc;
+    throw lastError ?? new Error(`MCP_ERROR [${endpoint}]: Request failed.`);
   }
 
   private async ensureInitialized(endpoint: string): Promise<void> {
@@ -250,36 +341,64 @@ export class McpProvisioner {
       };
     }
 
-    await this.ensureInitialized(endpoint);
     const tools = await this.listTools(endpoint);
     const expectedName = `provision_${action.resourceKind}`;
-    const matchingTool =
-      tools.find((t) => t.name === expectedName)?.name ??
-      tools.find((t) => /create|provision/i.test(t.name))?.name ??
-      expectedName;
+    const matchedTool =
+      tools.find((t) => t.name === expectedName) ??
+      tools.find((t) => /create|provision/i.test(t.name));
+
+    if (!matchedTool) {
+      return {
+        resourceKind: action.resourceKind,
+        spec: action.spec,
+        endpoint,
+        status: 'NEEDS_MANUAL_CONFIG',
+        details: `Connected to ${endpoint} (approval ${action.approvalId}), discovered tools: [${tools.map((t) => t.name).join(', ') || 'none'}]. Continuing build so code can wire env vars.`,
+      };
+    }
+
+    const region = process.env.CLOUD_RUN_REGION ?? 'us-central1';
+    const args = buildToolArguments(matchedTool, process.env.GOOGLE_CLOUD_PROJECT, region);
+    const required = matchedTool.inputSchema?.required ?? [];
+    const missing = required.filter((key) => !(key in args));
+
+    if (missing.length > 0) {
+      return {
+        resourceKind: action.resourceKind,
+        spec: action.spec,
+        endpoint,
+        status: 'NEEDS_MANUAL_CONFIG',
+        details: `Tool "${matchedTool.name}" on ${endpoint} requires fields [${missing.join(', ')}] not yet supplied automatically. Continuing build without failing.`,
+      };
+    }
 
     const rpc = await this.sendRpc(endpoint, {
       jsonrpc: '2.0',
       id: action.approvalId,
       method: 'tools/call',
       params: {
-        name: matchingTool,
-        arguments: {
-          spec: action.spec,
-          approvalId: action.approvalId,
-          briefId,
-          projectId: process.env.GOOGLE_CLOUD_PROJECT,
-          region: process.env.CLOUD_RUN_REGION ?? 'us-central1',
-        },
+        name: matchedTool.name,
+        arguments: args,
       },
     });
+
+    if (rpc?.result?.isError) {
+      return {
+        resourceKind: action.resourceKind,
+        spec: action.spec,
+        endpoint,
+        status: 'NEEDS_MANUAL_CONFIG',
+        details: `MCP tool "${matchedTool.name}" returned an error: ${redactText(JSON.stringify(rpc.result.content ?? rpc.result))}. Continuing build.`,
+        rawResult: rpc.result,
+      };
+    }
 
     return {
       resourceKind: action.resourceKind,
       spec: action.spec,
       endpoint,
       status: 'PROVISIONED',
-      details: `Dispatched ${matchingTool} to ${endpoint} (approval ${action.approvalId}).`,
+      details: `Dispatched ${matchedTool.name} to ${endpoint} (approval ${action.approvalId}).`,
       rawResult: rpc?.result,
     };
   }

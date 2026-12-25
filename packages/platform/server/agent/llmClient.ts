@@ -90,9 +90,9 @@ function buildGenerationConfigPayload(cfg?: GenerationConfig): Record<string, nu
 
 const RETRYABLE_STATUSES: ReadonlySet<number> = new Set([429, 500, 502, 503, 504]);
 const MAX_FETCH_RETRIES = 4;
-const BASE_BACKOFF_MS = 10_000;
+const BASE_BACKOFF_MS = 15_000;
 const MAX_BACKOFF_MS = 30_000;
-const DEFAULT_MIN_CALL_GAP_MS = 10_000;
+const DEFAULT_MIN_CALL_GAP_MS = 15_000;
 
 let lastLlmCallAt = 0;
 
