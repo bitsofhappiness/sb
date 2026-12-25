@@ -12,18 +12,31 @@ SA_NAME="site-builder-sa"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 
 prepare_infra() {
-  echo "1) Enabling required APIs..."
-  gcloud services enable \
-    run.googleapis.com \
-    cloudbuild.googleapis.com \
-    artifactregistry.googleapis.com \
-    secretmanager.googleapis.com \
-    aiplatform.googleapis.com \
-    storage.googleapis.com \
-    iam.googleapis.com \
-    cloudresourcemanager.googleapis.com \
-    logging.googleapis.com \
-    --project="${PROJECT_ID}"
+  echo "1) Checking required APIs..."
+  REQUIRED_APIS=(
+    "run.googleapis.com"
+    "cloudbuild.googleapis.com"
+    "artifactregistry.googleapis.com"
+    "secretmanager.googleapis.com"
+    "aiplatform.googleapis.com"
+    "storage.googleapis.com"
+    "iam.googleapis.com"
+    "cloudresourcemanager.googleapis.com"
+    "logging.googleapis.com"
+  )
+  ENABLED_APIS=$(gcloud services list --enabled --project="${PROJECT_ID}" --format="value(config.name)" 2>/dev/null || echo "")
+  MISSING_APIS=()
+  for API in "${REQUIRED_APIS[@]}"; do
+    if ! printf "%s\n" "${ENABLED_APIS}" | grep -Fxq "${API}"; then
+      MISSING_APIS+=("${API}")
+    fi
+  done
+  if [ "${#MISSING_APIS[@]}" -gt 0 ]; then
+    echo "Enabling missing APIs: ${MISSING_APIS[*]}"
+    gcloud services enable "${MISSING_APIS[@]}" --project="${PROJECT_ID}"
+  else
+    echo "All required APIs are already enabled."
+  fi
 
   echo "2) Creating service account (idempotent)..."
   gcloud iam service-accounts describe "${SA_EMAIL}" --project="${PROJECT_ID}" >/dev/null 2>&1 || \
