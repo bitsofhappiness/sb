@@ -88,6 +88,30 @@ function buildGenerationConfigPayload(cfg?: GenerationConfig): Record<string, nu
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+const RETRYABLE_STATUSES: ReadonlySet<number> = new Set([429, 500, 502, 503, 504]);
+const MAX_FETCH_RETRIES = 4;
+const BASE_BACKOFF_MS = 10_000;
+const MAX_BACKOFF_MS = 30_000;
+const DEFAULT_MIN_CALL_GAP_MS = 10_000;
+
+let lastLlmCallAt = 0;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getRetryDelayMs(attempt: number, retryAfterHeader: string | null): number {
+  if (retryAfterHeader) {
+    const seconds = Number(retryAfterHeader);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(MAX_BACKOFF_MS, Math.round(seconds * 1000));
+    }
+  }
+  const exp = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, attempt));
+  const jitter = Math.floor(Math.random() * 400);
+  return Math.min(MAX_BACKOFF_MS, exp + jitter);
+}
+
 /**
  * Production Vertex AI / Gemini API client supporting runtime provider switching
  * ('vertex' vs 'api-key'), shared region/location, model ID, and generation hyperparameters.
@@ -97,6 +121,7 @@ export class VertexLlmClient implements ILlmClient {
   private readonly defaultLocation: string;
   private readonly defaultModel: string;
   private readonly defaultApiKey: string | undefined;
+  private readonly minCallGapMs: number;
   private readonly resolveConfig?: () => Promise<LlmRuntimeConfig>;
   private readonly auth: GoogleAuth;
 
@@ -106,6 +131,7 @@ export class VertexLlmClient implements ILlmClient {
     location?: string;
     model?: string;
     apiKey?: string;
+    minCallGapMs?: number;
     resolveConfig?: () => Promise<LlmRuntimeConfig>;
   }) {
     this.projectId = options?.projectId ?? process.env.GOOGLE_CLOUD_PROJECT;
@@ -116,10 +142,25 @@ export class VertexLlmClient implements ILlmClient {
       'global';
     this.defaultModel = options?.model ?? process.env.GEMINI_MODEL ?? 'gemini-3-flash-preview';
     this.defaultApiKey = options?.apiKey ?? process.env.GEMINI_API_KEY;
+    const envGap = process.env.LLM_MIN_GAP_MS ? Number(process.env.LLM_MIN_GAP_MS) : undefined;
+    this.minCallGapMs =
+      options?.minCallGapMs ??
+      (envGap !== undefined && Number.isFinite(envGap) && envGap >= 0
+        ? envGap
+        : DEFAULT_MIN_CALL_GAP_MS);
     this.resolveConfig = options?.resolveConfig;
     this.auth = new GoogleAuth({
       scopes: ['https://www.googleapis.com/auth/cloud-platform'],
     });
+  }
+
+  private async waitForCallGap(): Promise<void> {
+    if (this.minCallGapMs <= 0) return;
+    const elapsed = Date.now() - lastLlmCallAt;
+    if (elapsed < this.minCallGapMs) {
+      await sleep(this.minCallGapMs - elapsed);
+    }
+    lastLlmCallAt = Date.now();
   }
 
   private async getTarget(): Promise<{
@@ -145,8 +186,64 @@ export class VertexLlmClient implements ILlmClient {
     };
   }
 
+  private async fetchWithRetry(
+    endpoint: string,
+    headers: Record<string, string>,
+    body: string,
+    errorPrefix: string
+  ): Promise<GeminiResponse> {
+    let lastError: Error | null = null;
+
+    for (let attempt = 0; attempt <= MAX_FETCH_RETRIES; attempt++) {
+      try {
+        await this.waitForCallGap();
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body,
+        });
+
+        if (response.ok) {
+          return (await response.json()) as GeminiResponse;
+        }
+
+        const errBody = await response.text().catch(() => '');
+        const err = new Error(`${errorPrefix} (${response.status}): ${redactText(errBody)}`);
+        lastError = err;
+
+        if (!RETRYABLE_STATUSES.has(response.status) || attempt === MAX_FETCH_RETRIES) {
+          throw err;
+        }
+
+        await sleep(getRetryDelayMs(attempt, response.headers.get('retry-after')));
+      } catch (err: any) {
+        if (err instanceof Error && err.message.startsWith(`${errorPrefix} (`)) {
+          const codeMatch = /\((\d{3})\)/.exec(err.message);
+          const code = codeMatch ? Number(codeMatch[1]) : 0;
+          if (!RETRYABLE_STATUSES.has(code) || attempt === MAX_FETCH_RETRIES) {
+            throw err;
+          }
+          lastError = err;
+          continue;
+        }
+
+        lastError = err instanceof Error ? err : new Error(String(err));
+        if (attempt === MAX_FETCH_RETRIES) {
+          throw lastError;
+        }
+        await sleep(getRetryDelayMs(attempt, null));
+      }
+    }
+
+    throw lastError ?? new Error(`${errorPrefix}: Unknown request failure.`);
+  }
+
   private async callEndpoint(body: Record<string, unknown>): Promise<GeminiResponse | null> {
     const target = await this.getTarget();
+    const serialized = JSON.stringify({
+      ...body,
+      ...(target.generationConfig ? { generationConfig: target.generationConfig } : {}),
+    });
 
     if (target.provider === 'api-key') {
       if (!target.apiKey && !this.projectId) {
@@ -158,19 +255,12 @@ export class VertexLlmClient implements ILlmClient {
         );
       }
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${target.model}:generateContent?key=${encodeURIComponent(target.apiKey)}`;
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...body,
-          ...(target.generationConfig ? { generationConfig: target.generationConfig } : {}),
-        }),
-      });
-      if (!response.ok) {
-        const errBody = await response.text().catch(() => '');
-        throw new Error(`GEMINI_API_ERROR (${response.status}): ${redactText(errBody)}`);
-      }
-      return (await response.json()) as GeminiResponse;
+      return this.fetchWithRetry(
+        endpoint,
+        { 'Content-Type': 'application/json' },
+        serialized,
+        'GEMINI_API_ERROR'
+      );
     }
 
     if (!this.projectId) {
@@ -189,24 +279,15 @@ export class VertexLlmClient implements ILlmClient {
       throw new Error('VERTEX_AI_AUTH_ERROR: Unable to acquire access token from ADC.');
     }
 
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
+    return this.fetchWithRetry(
+      endpoint,
+      {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({
-        ...body,
-        ...(target.generationConfig ? { generationConfig: target.generationConfig } : {}),
-      }),
-    });
-
-    if (!response.ok) {
-      const errBody = await response.text().catch(() => '');
-      throw new Error(`VERTEX_AI_ERROR (${response.status}): ${redactText(errBody)}`);
-    }
-
-    return (await response.json()) as GeminiResponse;
+      serialized,
+      'VERTEX_AI_ERROR'
+    );
   }
 
   async generateText(messages: LlmMessage[]): Promise<string> {
