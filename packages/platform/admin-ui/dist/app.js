@@ -30,12 +30,116 @@
     return data;
   }
 
+  function formatInline(raw) {
+    let s = esc(raw);
+    s = s.replace(/`([^`]+)`/g, '<code class="md-inline-code">$1</code>');
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+    s = s.replace(
+      /\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/[^\s)]*)\)/g,
+      '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+    );
+    return s;
+  }
+
+  function renderMarkdown(markdown) {
+    const src = String(markdown ?? '').replace(/\r\n/g, '\n');
+    const segments = src.split(/(```[\s\S]*?```)/g);
+    const out = [];
+
+    for (const seg of segments) {
+      if (seg.startsWith('```') && seg.endsWith('```')) {
+        const inner = seg.slice(3, -3);
+        const firstNewline = inner.indexOf('\n');
+        const lang = firstNewline >= 0 ? inner.slice(0, firstNewline).trim() : '';
+        const code = firstNewline >= 0 ? inner.slice(firstNewline + 1) : inner;
+        const langBadge = lang ? `<div class="md-code-lang">${esc(lang)}</div>` : '';
+        out.push(`<pre class="md-pre">${langBadge}<code>${esc(code)}</code></pre>`);
+        continue;
+      }
+
+      const lines = seg.split('\n');
+      let listType = null;
+      const closeList = () => {
+        if (listType) {
+          out.push(`</${listType}>`);
+          listType = null;
+        }
+      };
+
+      for (const rawLine of lines) {
+        const line = rawLine.trimEnd();
+        const trimmed = line.trim();
+
+        if (!trimmed) {
+          closeList();
+          continue;
+        }
+
+        if (/^---+$/.test(trimmed)) {
+          closeList();
+          out.push('<hr class="md-hr" />');
+          continue;
+        }
+
+        const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+        if (headingMatch) {
+          closeList();
+          const level = headingMatch[1].length;
+          out.push(`<h${level} class="md-h${level}">${formatInline(headingMatch[2])}</h${level}>`);
+          continue;
+        }
+
+        const quoteMatch = /^>\s?(.*)$/.exec(trimmed);
+        if (quoteMatch) {
+          closeList();
+          out.push(`<blockquote class="md-quote">${formatInline(quoteMatch[1])}</blockquote>`);
+          continue;
+        }
+
+        const ulMatch = /^[-*]\s+(.+)$/.exec(trimmed);
+        if (ulMatch) {
+          if (listType !== 'ul') {
+            closeList();
+            out.push('<ul class="md-ul">');
+            listType = 'ul';
+          }
+          out.push(`<li>${formatInline(ulMatch[1])}</li>`);
+          continue;
+        }
+
+        const olMatch = /^\d+\.\s+(.+)$/.exec(trimmed);
+        if (olMatch) {
+          if (listType !== 'ol') {
+            closeList();
+            out.push('<ol class="md-ol">');
+            listType = 'ol';
+          }
+          out.push(`<li>${formatInline(olMatch[1])}</li>`);
+          continue;
+        }
+
+        closeList();
+        out.push(`<p class="md-p">${formatInline(trimmed)}</p>`);
+      }
+      closeList();
+    }
+
+    return out.join('');
+  }
+
   function appendMessage(role, text) {
     const box = $('chat-messages');
     const div = document.createElement('div');
     div.className = `msg msg-${role}`;
     div.innerHTML = `<div class="msg-role">${role === 'user' ? 'You' : 'Planner'}</div><div class="msg-body"></div>`;
-    div.querySelector('.msg-body').textContent = text;
+    const body = div.querySelector('.msg-body');
+    if (role === 'assistant') {
+      body.classList.add('md-content');
+      body.innerHTML = renderMarkdown(text);
+    } else {
+      body.textContent = text;
+    }
     box.appendChild(div);
     box.scrollTop = box.scrollHeight;
   }
