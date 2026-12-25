@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AI Site Builder — Admin Console</title>
+    <link rel="stylesheet" href="/__admin/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span>AI Site Builder</span>
+          <span class="badge">Admin</span>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-history" class="btn btn-ghost" type="button">History</button>
+          <button id="btn-rollback" class="btn btn-ghost" type="button">Rollback</button>
+          <button id="btn-promote" class="btn btn-primary" type="button" disabled>Promote</button>
+          <button id="btn-settings" class="btn btn-ghost" type="button">Settings</button>
+        </div>
+      </header>
+
+      <div id="rotation-banner" class="alert-banner alert-warning hidden">
+        <strong>Security Advisory:</strong> You are signed in with the initial bootstrap password.
+        Please open <strong>Settings</strong> and set a new admin password before running builds or changing configuration.
+      </div>
+
+      <div id="preview-banner" class="alert-banner alert-info hidden">
+        <span>
+          <strong>Preview Ready:</strong>
+          <a id="preview-link" href="#" target="_blank" rel="noopener noreferrer">Open Preview</a>
+          <span class="preview-warning">
+            — Warning: Cloud Run preview revision URLs are publicly reachable if the URL is shared.
+          </span>
+        </span>
+        <span id="preview-revision" class="mono"></span>
+      </div>
+
+      <div class="workspace">
+        <aside class="sidebar">
+          <div class="sidebar-header">
+            <span>Chat Sessions</span>
+            <button id="btn-new-session" class="btn btn-sm" type="button">+ New</button>
+          </div>
+          <ul id="session-list" class="session-list"></ul>
+        </aside>
+
+        <main class="chat-panel">
+          <div id="chat-messages" class="chat-messages">
+            <div class="msg msg-assistant">
+              <div class="msg-role">Planner</div>
+              <div class="msg-body">
+                Describe the site you want to build — pages, APIs, databases, or styling.
+                I'll discuss the plan with you first and only edit code after you explicitly approve a build brief.
+              </div>
+            </div>
+          </div>
+
+          <div id="brief-card" class="brief-card hidden"></div>
+          <div id="job-stream" class="job-stream hidden"></div>
+
+          <form id="chat-form" class="chat-input-bar">
+            <input
+              id="chat-input"
+              type="text"
+              placeholder="Describe the site or change you want to build..."
+              autocomplete="off"
+              required
+            />
+            <button class="btn btn-primary" type="submit">Send</button>
+          </form>
+        </main>
+      </div>
+    </div>
+
+    <!-- Settings Slide-in Drawer -->
+    <div id="settings-drawer" class="drawer hidden">
+      <div class="drawer-backdrop" data-close="settings-drawer"></div>
+      <div class="drawer-content">
+        <div class="drawer-header">
+          <h2>Settings</h2>
+          <button class="btn btn-ghost" data-close="settings-drawer" type="button">&times;</button>
+        </div>
+
+        <form id="settings-form" class="drawer-body">
+          <label class="field">
+            <span>GitHub Repository URL</span>
+            <input id="setting-repo-url" type="url" placeholder="https://github.com/you/your-site.git" />
+          </label>
+          <label class="field">
+            <span>Default Branch</span>
+            <input id="setting-default-branch" type="text" placeholder="main" />
+          </label>
+          <label class="field">
+            <span>Fine-Grained GitHub Token</span>
+            <input id="setting-git-token" type="password" placeholder="github_pat_..." autocomplete="new-password" />
+            <small class="field-hint">
+              Use a fine-grained GitHub token scoped only to this single site repository with
+              <strong>Contents: Read and Write</strong> permission (plus force-push access for commit rollbacks).
+              The token is stored in Secret Manager and never placed in the AI's context.
+            </small>
+            <small id="token-status" class="field-status"></small>
+          </label>
+          <label class="field">
+            <span>Upstream Template URL (optional)</span>
+            <input id="setting-upstream-url" type="url" placeholder="https://github.com/org/ai-site-builder.git" />
+          </label>
+          <button class="btn btn-primary" type="submit">Save Repository Settings</button>
+          <p id="settings-feedback" class="feedback"></p>
+        </form>
+
+        <hr class="divider" />
+
+        <form id="password-form" class="drawer-body">
+          <label class="field">
+            <span>New Admin Password</span>
+            <input id="setting-new-password" type="password" minlength="10" placeholder="At least 10 characters" autocomplete="new-password" required />
+          </label>
+          <button class="btn btn-primary" type="submit">Rotate Admin Password</button>
+          <p id="password-feedback" class="feedback"></p>
+        </form>
+
+        <hr class="divider" />
+
+        <div class="drawer-body">
+          <button id="btn-upstream-sync" class="btn btn-ghost" type="button">Sync Upstream Platform Updates</button>
+          <p id="sync-feedback" class="feedback mono"></p>
+          <p class="fine-print">
+            Note: Cloud Run requests are subject to a 60-minute maximum timeout per request.
+            Builds run asynchronously and stream logs over SSE.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <!-- History & Rollback Drawer -->
+    <div id="history-drawer" class="drawer hidden">
+      <div class="drawer-backdrop" data-close="history-drawer"></div>
+      <div class="drawer-content">
+        <div class="drawer-header">
+          <h2>Change History &amp; Rollback</h2>
+          <button class="btn btn-ghost" data-close="history-drawer" type="button">&times;</button>
+        </div>
+        <div class="drawer-body">
+          <p class="field-hint">
+            Select any past commit to stage a no-traffic preview revision first. Promoting a rollback
+            archives the previous <code>main</code> tip to a dated branch before moving <code>main</code>.
+          </p>
+          <ul id="history-list" class="history-list"></ul>
+        </div>
+      </div>
+    </div>
+
+    <script src="/__admin/app.js"></script>
+  </body>
+</html>

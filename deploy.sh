@@ -3,7 +3,7 @@ set -euo pipefail
 
 MODE="${1:-full}"
 PROJECT_ID="${GOOGLE_CLOUD_PROJECT:?Set GOOGLE_CLOUD_PROJECT}"
-REGION="${CLOUD_RUN_REGION:-us-central1}"
+REGION="${CLOUD_RUN_REGION:-${GOOGLE_CLOUD_REGION:-us-central1}}"
 SERVICE_NAME="${SERVICE_NAME:-ai-site-builder}"
 GEMINI_MODEL="${GEMINI_MODEL:-gemini-2.5-flash}"
 ARTIFACT_REPO="${ARTIFACT_REGISTRY_REPO:-cloud-run-source-deploy}"
