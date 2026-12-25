@@ -1,6 +1,7 @@
 const SECRET_PATTERNS: ReadonlyArray<RegExp> = [
   /github_pat_[A-Za-z0-9_]{16,}/g,
   /gh[pousr]_[A-Za-z0-9]{16,}/g,
+  /AIza[A-Za-z0-9_-]{20,}/g,
   /\$argon2(?:id|i|d)\$[^\s"'`]+/g,
   /Basic\s+[A-Za-z0-9+/=]{8,}/gi,
   /Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi,
@@ -42,6 +43,8 @@ export function redactObject<T>(value: T): T {
         lowerKey.includes('token') ||
         lowerKey.includes('password') ||
         lowerKey.includes('secret') ||
+        lowerKey.includes('apikey') ||
+        lowerKey.includes('api_key') ||
         lowerKey === 'authorization'
       ) {
         out[key] = typeof val === 'string' && val.length > 0 ? '[REDACTED]' : val;

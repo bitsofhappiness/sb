@@ -253,15 +253,39 @@
     };
   }
 
+  function setProviderToggle(provider) {
+    const val = provider === 'api-key' ? 'api-key' : 'vertex';
+    $('setting-llm-provider').value = val;
+    $('provider-vertex').classList.toggle('active', val === 'vertex');
+    $('provider-api-key').classList.toggle('active', val === 'api-key');
+    $('api-key-field').classList.toggle('hidden', val !== 'api-key');
+  }
+
+  function parseOptionalNumber(id) {
+    const raw = $(id).value.trim();
+    if (!raw) return null;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : null;
+  }
+
   async function loadSettings() {
     try {
       const s = await api('/settings');
       $('setting-repo-url').value = s.repoUrl || '';
       $('setting-default-branch').value = s.defaultBranch || 'main';
       $('setting-upstream-url').value = s.upstreamUrl || '';
-      $('setting-gemini-model').value = s.geminiModel || 'gemini-3.5-flash-lite';
+      setProviderToggle(s.llmProvider || 'vertex');
+      $('setting-gemini-model').value = s.geminiModel || 'gemini-3-flash-preview';
       $('setting-vertex-location').value = s.vertexLocation || 'global';
+      const gc = s.generationConfig || {};
+      $('param-temperature').value = gc.temperature ?? '';
+      $('param-top-p').value = gc.topP ?? '';
+      $('param-top-k').value = gc.topK ?? '';
+      $('param-frequency-penalty').value = gc.frequencyPenalty ?? '';
+      $('param-presence-penalty').value = gc.presencePenalty ?? '';
+      $('param-max-tokens').value = gc.maxOutputTokens ?? '';
       $('token-status').textContent = s.hasGitToken ? 'A GitHub token is currently saved in Secret Manager.' : '';
+      $('api-key-status').textContent = s.hasGeminiApiKey ? 'A Gemini API key is currently saved in Secret Manager.' : '';
       $('rotation-banner').classList.toggle('hidden', !s.mustRotatePassword);
     } catch (err) {
       console.error(err);
@@ -376,21 +400,36 @@
     el.addEventListener('click', () => $(el.dataset.close).classList.add('hidden'));
   });
 
+  $('provider-vertex').onclick = () => setProviderToggle('vertex');
+  $('provider-api-key').onclick = () => setProviderToggle('api-key');
+
   $('settings-form').onsubmit = async (e) => {
     e.preventDefault();
     try {
+      const generationConfig = {
+        temperature: parseOptionalNumber('param-temperature'),
+        topP: parseOptionalNumber('param-top-p'),
+        topK: parseOptionalNumber('param-top-k'),
+        frequencyPenalty: parseOptionalNumber('param-frequency-penalty'),
+        presencePenalty: parseOptionalNumber('param-presence-penalty'),
+        maxOutputTokens: parseOptionalNumber('param-max-tokens'),
+      };
       const res = await api('/settings', {
         method: 'PUT',
         body: JSON.stringify({
           repoUrl: $('setting-repo-url').value.trim(),
           defaultBranch: $('setting-default-branch').value.trim() || 'main',
           upstreamUrl: $('setting-upstream-url').value.trim(),
-          geminiModel: $('setting-gemini-model').value.trim() || 'gemini-3.5-flash-lite',
+          llmProvider: $('setting-llm-provider').value,
+          geminiApiKey: $('setting-gemini-api-key').value.trim() || undefined,
+          geminiModel: $('setting-gemini-model').value.trim() || 'gemini-3-flash-preview',
           vertexLocation: $('setting-vertex-location').value.trim() || 'global',
+          generationConfig,
           gitToken: $('setting-git-token').value.trim() || undefined,
         }),
       });
       $('setting-git-token').value = '';
+      $('setting-gemini-api-key').value = '';
       $('settings-feedback').textContent = `Saved: ${(res.updatedKeys || []).join(', ') || 'no changes'}`;
       await loadSettings();
     } catch (err) {

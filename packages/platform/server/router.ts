@@ -46,16 +46,34 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
   }
 
   const resolveLlmConfig = async () => {
-    const raw = await options.secretStore.getLatest(SECRET_NAMES.REPO_CONFIG);
-    if (!raw) return {};
+    const [raw, apiKey] = await Promise.all([
+      options.secretStore.getLatest(SECRET_NAMES.REPO_CONFIG),
+      options.secretStore.getLatest(SECRET_NAMES.GEMINI_API_KEY),
+    ]);
+    if (!raw) return { apiKey: apiKey ?? undefined };
     try {
-      const parsed = JSON.parse(raw) as { geminiModel?: string; vertexLocation?: string };
+      const parsed = JSON.parse(raw) as {
+        llmProvider?: 'vertex' | 'api-key';
+        geminiModel?: string;
+        vertexLocation?: string;
+        generationConfig?: {
+          temperature?: number;
+          topP?: number;
+          topK?: number;
+          frequencyPenalty?: number;
+          presencePenalty?: number;
+          maxOutputTokens?: number;
+        };
+      };
       return {
+        provider: parsed.llmProvider,
+        apiKey: apiKey ?? undefined,
         model: parsed.geminiModel,
         location: parsed.vertexLocation,
+        generationConfig: parsed.generationConfig,
       };
     } catch {
-      return {};
+      return { apiKey: apiKey ?? undefined };
     }
   };
 

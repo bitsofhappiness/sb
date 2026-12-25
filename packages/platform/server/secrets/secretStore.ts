@@ -8,6 +8,7 @@ export const SECRET_NAMES = {
   REPO_CONFIG: 'site-builder-repo-config',
   LAST_COMMIT: 'site-builder-last-commit',
   COST_SIGNING_SECRET: 'site-builder-cost-signing-secret',
+  GEMINI_API_KEY: 'site-builder-gemini-api-key',
 } as const;
 
 export interface ISecretStore {

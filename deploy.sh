@@ -9,7 +9,7 @@ if ! command -v gcloud >/dev/null 2>&1; then
 fi
 REGION="${CLOUD_RUN_REGION:-${GOOGLE_CLOUD_REGION:-us-central1}}"
 SERVICE_NAME="${SERVICE_NAME:-ai-site-builder}"
-GEMINI_MODEL="${GEMINI_MODEL:-gemini-3.5-flash-lite}"
+GEMINI_MODEL="${GEMINI_MODEL:-gemini-3-flash-preview}"
 VERTEX_AI_LOCATION="${VERTEX_AI_LOCATION:-global}"
 ARTIFACT_REPO="${ARTIFACT_REGISTRY_REPO:-cloud-run-source-deploy}"
 STAGING_BUCKET="${BUILD_STAGING_BUCKET:-${PROJECT_ID}-site-builder-builds}"

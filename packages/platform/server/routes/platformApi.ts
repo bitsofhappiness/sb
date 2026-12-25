@@ -13,7 +13,7 @@ import { CostApprovalLog } from '../agent/costApprovalLog';
 import { McpProvisioner } from '../mcp/provisioner';
 import { IamGranter } from '../mcp/iamGranter';
 import { redactText } from '../redact';
-import type { CostApprovalEntry, RepoConfig } from '../types';
+import type { CostApprovalEntry, GenerationConfig, LlmProvider, RepoConfig } from '../types';
 
 export interface PlatformDependencies {
   repoRoot: string;
@@ -42,6 +42,31 @@ async function getRepoConfig(secretStore: ISecretStore): Promise<RepoConfig> {
   }
 }
 
+function sanitizeGenerationConfig(input: unknown): GenerationConfig | undefined {
+  if (!input || typeof input !== 'object') return undefined;
+  const raw = input as Record<string, unknown>;
+  const parseOpt = (v: unknown, min: number, max: number): number | undefined => {
+    if (v === null || v === undefined || v === '') return undefined;
+    const n = Number(v);
+    if (!Number.isFinite(n)) return undefined;
+    return Math.min(max, Math.max(min, n));
+  };
+  const cfg: GenerationConfig = {};
+  const temp = parseOpt(raw.temperature, 0, 2);
+  if (temp !== undefined) cfg.temperature = temp;
+  const topP = parseOpt(raw.topP, 0, 1);
+  if (topP !== undefined) cfg.topP = topP;
+  const topK = parseOpt(raw.topK, 1, 1000);
+  if (topK !== undefined) cfg.topK = Math.round(topK);
+  const freq = parseOpt(raw.frequencyPenalty, -2, 2);
+  if (freq !== undefined) cfg.frequencyPenalty = freq;
+  const pres = parseOpt(raw.presencePenalty, -2, 2);
+  if (pres !== undefined) cfg.presencePenalty = pres;
+  const maxOut = parseOpt(raw.maxOutputTokens, 1, 65536);
+  if (maxOut !== undefined) cfg.maxOutputTokens = Math.round(maxOut);
+  return Object.keys(cfg).length > 0 ? cfg : undefined;
+}
+
 export async function registerPlatformApiRoutes(
   app: FastifyInstance,
   deps: PlatformDependencies
@@ -58,18 +83,23 @@ export async function registerPlatformApiRoutes(
   } = deps;
 
   app.get('/settings', async () => {
-    const [config, gitToken, adminHash] = await Promise.all([
+    const [config, gitToken, geminiApiKey, adminHash] = await Promise.all([
       getRepoConfig(secretStore),
       secretStore.getLatest(SECRET_NAMES.GIT_TOKEN),
+      secretStore.getLatest(SECRET_NAMES.GEMINI_API_KEY),
       secretStore.getLatest(SECRET_NAMES.ADMIN_HASH),
     ]);
+    const hasGeminiApiKey = Boolean(geminiApiKey || process.env.GEMINI_API_KEY);
     return {
       repoUrl: config.repoUrl,
       defaultBranch: config.defaultBranch,
       upstreamUrl: config.upstreamUrl ?? '',
-      geminiModel: config.geminiModel || process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+      llmProvider: config.llmProvider ?? (process.env.GEMINI_API_KEY ? 'api-key' : 'vertex'),
+      geminiModel: config.geminiModel || process.env.GEMINI_MODEL || 'gemini-3-flash-preview',
       vertexLocation: config.vertexLocation || process.env.VERTEX_AI_LOCATION || 'global',
+      generationConfig: config.generationConfig ?? {},
       hasGitToken: Boolean(gitToken),
+      hasGeminiApiKey,
       mustRotatePassword: !adminHash,
     };
   });
@@ -80,8 +110,11 @@ export async function registerPlatformApiRoutes(
       defaultBranch?: string;
       upstreamUrl?: string;
       gitToken?: string;
+      llmProvider?: LlmProvider;
+      geminiApiKey?: string;
       geminiModel?: string;
       vertexLocation?: string;
+      generationConfig?: GenerationConfig;
     };
   }>('/settings', async (req) => {
     const body = req.body ?? {};
@@ -91,10 +124,16 @@ export async function registerPlatformApiRoutes(
       body.repoUrl !== undefined ||
       body.defaultBranch !== undefined ||
       body.upstreamUrl !== undefined ||
+      body.llmProvider !== undefined ||
       body.geminiModel !== undefined ||
-      body.vertexLocation !== undefined
+      body.vertexLocation !== undefined ||
+      body.generationConfig !== undefined
     ) {
       const current = await getRepoConfig(secretStore);
+      const nextProvider: LlmProvider | undefined =
+        body.llmProvider === 'api-key' || body.llmProvider === 'vertex'
+          ? body.llmProvider
+          : current.llmProvider;
       const next: RepoConfig = {
         repoUrl: body.repoUrl !== undefined ? body.repoUrl.trim() : current.repoUrl,
         defaultBranch:
@@ -103,25 +142,39 @@ export async function registerPlatformApiRoutes(
             : current.defaultBranch,
         upstreamUrl:
           body.upstreamUrl !== undefined ? body.upstreamUrl.trim() : current.upstreamUrl,
+        llmProvider: nextProvider,
         geminiModel:
           body.geminiModel !== undefined ? body.geminiModel.trim() : current.geminiModel,
         vertexLocation:
           body.vertexLocation !== undefined
             ? body.vertexLocation.trim()
             : current.vertexLocation,
+        generationConfig:
+          body.generationConfig !== undefined
+            ? sanitizeGenerationConfig(body.generationConfig)
+            : current.generationConfig,
       };
       await secretStore.putNewVersion(SECRET_NAMES.REPO_CONFIG, JSON.stringify(next));
       secretStore.evict(SECRET_NAMES.REPO_CONFIG);
       if (body.repoUrl !== undefined) updatedKeys.push('repoUrl');
       if (body.defaultBranch !== undefined) updatedKeys.push('defaultBranch');
       if (body.upstreamUrl !== undefined) updatedKeys.push('upstreamUrl');
+      if (body.llmProvider !== undefined) updatedKeys.push('llmProvider');
       if (body.geminiModel !== undefined) updatedKeys.push('geminiModel');
       if (body.vertexLocation !== undefined) updatedKeys.push('vertexLocation');
+      if (body.generationConfig !== undefined) updatedKeys.push('generationConfig');
     }
 
     if (body.gitToken !== undefined && body.gitToken.trim().length > 0) {
       await secretStore.putNewVersion(SECRET_NAMES.GIT_TOKEN, body.gitToken.trim());
+      secretStore.evict(SECRET_NAMES.GIT_TOKEN);
       updatedKeys.push('gitToken');
+    }
+
+    if (body.geminiApiKey !== undefined && body.geminiApiKey.trim().length > 0) {
+      await secretStore.putNewVersion(SECRET_NAMES.GEMINI_API_KEY, body.geminiApiKey.trim());
+      secretStore.evict(SECRET_NAMES.GEMINI_API_KEY);
+      updatedKeys.push('geminiApiKey');
     }
 
     return { success: true, updatedKeys };
@@ -271,10 +324,16 @@ export async function registerPlatformApiRoutes(
             workspaceDir,
             new VertexLlmClient({
               resolveConfig: async () => {
-                const latest = await getRepoConfig(secretStore);
+                const [latest, apiKey] = await Promise.all([
+                  getRepoConfig(secretStore),
+                  secretStore.getLatest(SECRET_NAMES.GEMINI_API_KEY),
+                ]);
                 return {
+                  provider: latest.llmProvider,
+                  apiKey: apiKey ?? undefined,
                   model: latest.geminiModel,
                   location: latest.vertexLocation,
+                  generationConfig: latest.generationConfig,
                 };
               },
             })

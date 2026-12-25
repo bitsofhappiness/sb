@@ -91,12 +91,25 @@ export interface ChatSession {
   updatedAt: string;
 }
 
+export type LlmProvider = 'vertex' | 'api-key';
+
+export interface GenerationConfig {
+  temperature?: number;
+  topP?: number;
+  topK?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
+  maxOutputTokens?: number;
+}
+
 export interface RepoConfig {
   repoUrl: string;
   defaultBranch: string;
   upstreamUrl?: string;
+  llmProvider?: LlmProvider;
   geminiModel?: string;
   vertexLocation?: string;
+  generationConfig?: GenerationConfig;
 }
 
 export interface LastCommitState {
