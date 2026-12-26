@@ -84,8 +84,9 @@ prepare_infra() {
     "roles/storage.admin"
     "roles/logging.logWriter"
     "roles/serviceusage.serviceUsageConsumer"
+    "roles/serviceusage.serviceUsageAdmin"
     "roles/cloudsql.admin"
-    "roles/datastore.user"
+    "roles/datastore.owner"
     "roles/redis.admin"
     "roles/resourcemanager.projectIamAdmin"
   )
