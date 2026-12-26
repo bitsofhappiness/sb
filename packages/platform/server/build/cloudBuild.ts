@@ -72,7 +72,7 @@ export class CloudBuildDeployer {
         'tar',
         [
           '--exclude=node_modules',
-          '--exclude=dist',
+          '--exclude=./dist',
           '--exclude=.git',
           '-czf',
           tmpTar,
