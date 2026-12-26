@@ -63,6 +63,16 @@ prepare_infra() {
       --quiet >/dev/null || true
   done
 
+  echo "2c) Granting serviceAccountUser on default Compute SA (${PROJECT_NUMBER}-compute@developer.gserviceaccount.com)..."
+  COMPUTE_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+  for CALLER_SA in "${SA_EMAIL}" "${PROJECT_NUMBER}@cloudbuild.gserviceaccount.com"; do
+    gcloud iam service-accounts add-iam-policy-binding "${COMPUTE_SA}" \
+      --project="${PROJECT_ID}" \
+      --member="serviceAccount:${CALLER_SA}" \
+      --role="roles/iam.serviceAccountUser" \
+      --quiet >/dev/null || true
+  done
+
   echo "3) Checking & binding IAM roles..."
   ROLES=(
     "roles/cloudbuild.builds.editor"
