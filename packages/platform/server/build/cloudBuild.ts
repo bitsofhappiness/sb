@@ -89,7 +89,7 @@ export class CloudBuildDeployer {
       });
       return { bucket: this.stagingBucket, object: objectName };
     } finally {
-      await fs.rm(tmpTar, { force: true }).catch(() => {});
+      await fs.rm(tmpTar, { force: true }).catch(() => { });
     }
   }
 
@@ -120,18 +120,18 @@ export class CloudBuildDeployer {
     // without requiring a separate Cloud Build GitHub App connection.
     const source = params.workspaceDir
       ? {
-          storageSource: await this.archiveAndUploadWorkspace(
-            params.workspaceDir,
-            `builds/${params.jobId}.tar.gz`,
-            params.onLog
-          ),
-        }
+        storageSource: await this.archiveAndUploadWorkspace(
+          params.workspaceDir,
+          `builds/${params.jobId}.tar.gz`,
+          params.onLog
+        ),
+      }
       : {
-          gitSource: {
-            url: params.repoUrl,
-            revision: params.branch,
-          },
-        };
+        gitSource: {
+          url: params.repoUrl,
+          revision: params.branch,
+        },
+      };
 
     params.onLog?.(`Dispatching Cloud Build for ${params.branch} -> ${imageUri}`);
     const [operation] = await buildClient.createBuild({
@@ -150,7 +150,7 @@ export class CloudBuildDeployer {
                 'if [ -d .git ]; then',
                 '  git fetch origin main --depth=1 || true',
                 '  CHANGED=$(git diff --name-only origin/main...HEAD || true)',
-                '  if echo "$CHANGED" | grep -E "^(packages/platform/|\\.ai/cost-approvals\\.jsonl$|\\.github/workflows/|Dockerfile$|app\\.json$|deploy\\.sh$|\\.agentignore$)"; then',
+                '  if echo "$$CHANGED" | grep -E "^(packages/platform/|\\.ai/cost-approvals\\.jsonl$|\\.github/workflows/|Dockerfile$|app\\.json$|deploy\\.sh$|\\.agentignore$)"; then',
                 '    echo "PROTECTED_ZONE_VIOLATION detected in Cloud Build!"',
                 '    exit 1',
                 '  fi',
