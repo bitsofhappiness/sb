@@ -49,6 +49,20 @@ prepare_infra() {
       --display-name="AI Site Builder Runtime SA" \
       --project="${PROJECT_ID}"
 
+  echo "2b) Granting Cloud Build serviceAccountUser on ${SA_EMAIL}..."
+  PROJECT_NUMBER=$(gcloud projects describe "${PROJECT_ID}" --format="value(projectNumber)")
+  BUILD_SAS=(
+    "${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+    "${PROJECT_NUMBER}@cloudbuild.gserviceaccount.com"
+  )
+  for BUILD_SA in "${BUILD_SAS[@]}"; do
+    gcloud iam service-accounts add-iam-policy-binding "${SA_EMAIL}" \
+      --project="${PROJECT_ID}" \
+      --member="serviceAccount:${BUILD_SA}" \
+      --role="roles/iam.serviceAccountUser" \
+      --quiet >/dev/null || true
+  done
+
   echo "3) Checking & binding IAM roles..."
   ROLES=(
     "roles/cloudbuild.builds.editor"
