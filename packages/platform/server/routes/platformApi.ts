@@ -312,8 +312,16 @@ export async function registerPlatformApiRoutes(
           );
         }
 
+        const planningSession = planner.getSession(approvedBrief.sessionId);
+        const conversationContext = planningSession
+          ? planningSession.messages
+              .map((m) => `${m.role === 'user' ? 'USER' : 'ARCHITECT'}: ${m.content}`)
+              .join('\n\n')
+          : undefined;
+
         const result = await orchestrator.executeApprovedBrief({
           brief: approvedBrief,
+          conversationContext,
           jobId: job.jobId,
           branch: job.branch,
           workspaceDir: workspaceDirForBuild,

@@ -20,15 +20,24 @@ retry_gcloud() {
   local max_attempts=5
   local delay=5
   local attempt=1
+  local tmp_err
+  tmp_err=$(mktemp)
   while true; do
-    if "$@"; then
+    if "$@" 2>"${tmp_err}"; then
+      rm -f "${tmp_err}"
       return 0
     fi
+    cat "${tmp_err}" >&2
+    if grep -qE "AUTH_PERMISSION_DENIED|does not have permission|not found|INVALID_ARGUMENT" "${tmp_err}"; then
+      rm -f "${tmp_err}"
+      return 1
+    fi
     if [ "${attempt}" -ge "${max_attempts}" ]; then
+      rm -f "${tmp_err}"
       echo "Command failed after ${max_attempts} attempts: $*" >&2
       return 1
     fi
-    echo "  [retry ${attempt}/${max_attempts}] transient error; waiting ${delay}s..."
+    echo "  [retry ${attempt}/${max_attempts}] transient error; waiting ${delay}s..." >&2
     sleep "${delay}"
     delay=$((delay * 2))
     attempt=$((attempt + 1))

@@ -38,11 +38,13 @@ function trimHistory(history: ConversationContent[]): ConversationContent[] {
 const AGENT_TOOLS: ToolDeclaration[] = [
   {
     name: 'list_files',
-    description: 'List files and directories inside the workspace repository.',
+    description:
+      'List files and directories inside the workspace repository. Defaults to recursive=true so you get the entire file tree in one call.',
     parameters: {
       type: 'OBJECT',
       properties: {
         directory: { type: 'STRING', description: 'Relative directory path (default ".")' },
+        recursive: { type: 'BOOLEAN', description: 'Recursively list nested files (default true)' },
       },
     },
   },
@@ -116,15 +118,40 @@ export class CodingAgent {
     return fs.readFile(resolved, 'utf8');
   }
 
-  async listFiles(directory: string = '.'): Promise<string[]> {
-    const target = path.resolve(this.workspaceRoot, directory);
-    const entries = await fs.readdir(target, { withFileTypes: true });
-    return entries
-      .filter((e) => e.name !== 'node_modules' && e.name !== '.git' && e.name !== 'dist')
-      .map((e) => {
-        const rel = path.posix.join(directory === '.' ? '' : directory, e.name);
-        return isProtectedPath(rel) ? `${rel} [LOCKED]` : rel;
-      });
+  async listFiles(directory: string = '.', recursive: boolean = true): Promise<string[]> {
+    const ignored = new Set(['node_modules', '.git', 'dist']);
+    const results: string[] = [];
+    const maxEntries = 300;
+    const baseRoot = path.resolve(this.workspaceRoot);
+
+    const walk = async (relDir: string): Promise<void> => {
+      if (results.length >= maxEntries) return;
+      const target = path.resolve(baseRoot, relDir);
+      if (target !== baseRoot && !target.startsWith(`${baseRoot}${path.sep}`)) {
+        throw new Error(`SECURITY_VIOLATION: Path escapes workspace: ${relDir}`);
+      }
+      const entries = await fs.readdir(target, { withFileTypes: true });
+      for (const entry of entries) {
+        if (results.length >= maxEntries) return;
+        if (ignored.has(entry.name)) continue;
+        const rel = relDir === '.' ? entry.name : path.posix.join(relDir, entry.name);
+        if (entry.isDirectory()) {
+          if (recursive) {
+            await walk(rel);
+          } else {
+            results.push(isProtectedPath(rel) ? `${rel}/ [LOCKED]` : `${rel}/`);
+          }
+        } else {
+          results.push(isProtectedPath(rel) ? `${rel} [LOCKED]` : rel);
+        }
+      }
+    };
+
+    await walk(directory);
+    if (results.length >= maxEntries) {
+      results.push(`... (truncated at ${maxEntries} entries)`);
+    }
+    return results.sort();
   }
 
   async writeFile(relativePath: string, content: string): Promise<BuilderToolResult> {
@@ -239,7 +266,8 @@ export class CodingAgent {
       switch (name) {
         case 'list_files': {
           const dir = typeof args.directory === 'string' ? args.directory : '.';
-          return { ok: true, files: await this.listFiles(dir) };
+          const recursive = typeof args.recursive === 'boolean' ? args.recursive : true;
+          return { ok: true, files: await this.listFiles(dir, recursive) };
         }
         case 'read_file': {
           const filePath = String(args.path ?? '');

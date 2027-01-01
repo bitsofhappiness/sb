@@ -195,9 +195,18 @@
       `
       : '';
 
+    const pagesHtml = Array.isArray(brief.pages) && brief.pages.length
+      ? `<div class="field-hint"><strong>Pages:</strong> ${brief.pages.map(esc).join(', ')}</div>`
+      : '';
+    const apisHtml = Array.isArray(brief.apis) && brief.apis.length
+      ? `<div class="field-hint"><strong>APIs:</strong> ${brief.apis.map((a) => `<code>${esc(a.method)} ${esc(a.path)}</code>`).join(', ')}</div>`
+      : '';
+
     card.innerHTML = `
       <h3>Build Brief: ${esc(brief.briefId)} <span class="badge">${esc(brief.mode)}</span></h3>
       <div class="field-hint">${esc(brief.summary)}</div>
+      ${pagesHtml}
+      ${apisHtml}
       ${costHtml}
       <div class="brief-actions">
         <button id="btn-approve-build" class="btn btn-primary" type="button">Approve &amp; Build Preview</button>

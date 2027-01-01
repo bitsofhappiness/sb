@@ -123,6 +123,7 @@ interface SessionContext {
 
 export interface OrchestratorExecutionParams {
   brief: BuildBrief;
+  conversationContext?: string;
   jobId: string;
   branch: string;
   workspaceDir?: string;
@@ -191,7 +192,18 @@ export class OrchestratorAgent {
   async executeApprovedBrief(
     params: OrchestratorExecutionParams
   ): Promise<OrchestratorExecutionResult> {
-    const { brief, jobId, branch, workspaceDir, repoUrl, defaultBranch, gitToken, onPhase, onCommit } = params;
+    const {
+      brief,
+      conversationContext,
+      jobId,
+      branch,
+      workspaceDir,
+      repoUrl,
+      defaultBranch,
+      gitToken,
+      onPhase,
+      onCommit,
+    } = params;
 
     if (brief.status !== 'APPROVED') {
       throw new Error(`BUILD_GATE_DENIED: Brief ${brief.briefId} is ${brief.status}, not APPROVED.`);
@@ -224,8 +236,16 @@ export class OrchestratorAgent {
       `Execute approved BuildBrief ${brief.briefId} (job ${jobId}, branch ${branch}).`,
       `GCP Project: ${process.env.GOOGLE_CLOUD_PROJECT ?? 'local-mode'}, Region: ${process.env.CLOUD_RUN_REGION ?? 'us-central1'}.`,
       `Git workspace attached: ${workspaceDir ? 'yes' : 'no (simulation mode)'}.`,
-      `Approved Brief JSON:\n${JSON.stringify(brief, null, 2)}`,
-    ].join('\n');
+      brief.requirements
+        ? `\nAgreed Requirements & Spec:\n${brief.requirements}`
+        : '',
+      conversationContext
+        ? `\nFull Planning Conversation Transcript (implement everything agreed here):\n${conversationContext}`
+        : '',
+      `\nApproved Brief JSON:\n${JSON.stringify(brief, null, 2)}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     session.orchestratorHistory.push({
       role: 'user',
@@ -310,7 +330,9 @@ export class OrchestratorAgent {
             const task = String(args.task ?? '');
             const extraNotes = [
               typeof args.contextNotes === 'string' ? args.contextNotes : '',
+              brief.requirements ? `Agreed Build Requirements:\n${brief.requirements}` : '',
               provisionedNotes.length > 0 ? `Provisioned via MCP:\n${provisionedNotes.join('\n')}` : '',
+              conversationContext ? `Planning Chat Transcript:\n${conversationContext}` : '',
             ]
               .filter(Boolean)
               .join('\n\n');

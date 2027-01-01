@@ -164,6 +164,10 @@ export class Planner {
     let brief: BuildBrief | undefined;
     if (shouldCreateBrief) {
       const fullConversation = session.messages.map((m) => m.content).join('\n');
+      const transcript = session.messages
+        .map((m) => `${m.role === 'user' ? 'USER' : 'ARCHITECT'}: ${m.content}`)
+        .join('\n\n');
+
       const costActions: BuildBriefCostAction[] = [];
       for (const candidate of COST_KEYWORDS) {
         if (candidate.regex.test(fullConversation)) {
@@ -177,18 +181,75 @@ export class Planner {
         }
       }
 
+      // Synthesize a real BuildBrief from the ENTIRE planning conversation (not hardcoded /about)
+      let synthesized: Partial<BuildBrief> = {};
+      try {
+        const briefJsonRaw = await this.llm.generateText([
+          {
+            role: 'system',
+            content: [
+              'You synthesize a structured BuildBrief JSON from a planning conversation for a fixed Node.js (TypeScript) + Fastify monolith under src/.',
+              'Respond with ONLY a valid JSON object (no markdown fences, no commentary) matching this exact shape:',
+              '{"summary":"concise title of what is being built","requirements":"detailed markdown spec covering every page, feature, API endpoint, data model, UI/UX detail, GCP resource, and constraint agreed in the conversation","mode":"hybrid","pages":["/"],"apis":[{"method":"GET","path":"/api/health","description":"Health check"}],"packagesToInstall":[]}',
+              'Do NOT invent generic /about pages unless the user actually asked for one. Capture every concrete detail discussed.',
+            ].join(' '),
+          },
+          {
+            role: 'user',
+            content: `Synthesize the BuildBrief JSON from this full conversation:\n\n${transcript}`,
+          },
+        ]);
+
+        const cleaned = briefJsonRaw
+          .trim()
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/, '')
+          .trim();
+        const jsonStart = cleaned.indexOf('{');
+        const jsonEnd = cleaned.lastIndexOf('}');
+        if (jsonStart >= 0 && jsonEnd > jsonStart) {
+          synthesized = JSON.parse(cleaned.slice(jsonStart, jsonEnd + 1)) as Partial<BuildBrief>;
+        }
+      } catch {
+        // Fallback below preserves full conversation transcript in requirements.
+      }
+
+      const fallbackSummary =
+        session.messages.find((m) => m.role === 'user')?.content.slice(0, 140) ||
+        message.slice(0, 140);
+
       brief = {
         briefId: `brf_${crypto.randomUUID().slice(0, 8)}`,
         sessionId,
-        summary: message.slice(0, 140),
-        mode: /\bapi[- ]only\b/i.test(fullConversation)
-          ? 'api-only'
-          : /\bmpa\b/i.test(fullConversation)
-            ? 'mpa'
-            : 'hybrid',
-        pages: ['/', '/about'],
-        apis: [{ method: 'GET', path: '/api/health', description: 'Service health check' }],
-        packagesToInstall: [],
+        summary:
+          typeof synthesized.summary === 'string' && synthesized.summary.trim().length > 0
+            ? synthesized.summary.trim().slice(0, 200)
+            : fallbackSummary,
+        requirements:
+          typeof synthesized.requirements === 'string' && synthesized.requirements.trim().length > 0
+            ? synthesized.requirements.trim()
+            : transcript,
+        mode:
+          synthesized.mode === 'mpa' ||
+          synthesized.mode === 'api-only' ||
+          synthesized.mode === 'hybrid'
+            ? synthesized.mode
+            : /\bapi[- ]only\b/i.test(fullConversation)
+              ? 'api-only'
+              : /\bmpa\b/i.test(fullConversation)
+                ? 'mpa'
+                : 'hybrid',
+        pages:
+          Array.isArray(synthesized.pages) && synthesized.pages.length > 0
+            ? synthesized.pages.map((p) => String(p)).filter(Boolean)
+            : ['/'],
+        apis:
+          Array.isArray(synthesized.apis) && synthesized.apis.length > 0
+            ? synthesized.apis
+            : [{ method: 'GET', path: '/api/health', description: 'Service health check' }],
+        packagesToInstall: Array.isArray(synthesized.packagesToInstall)
+          ? synthesized.packagesToInstall.map((p) => String(p)).filter(Boolean)
+          : [],
         costActions,
         status: 'PENDING_APPROVAL',
         createdAt: now,

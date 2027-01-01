@@ -19,6 +19,7 @@ export interface BuildBrief {
   briefId: string;
   sessionId: string;
   summary: string;
+  requirements?: string;
   mode: AppMode;
   pages: string[];
   apis: BuildBriefApi[];
