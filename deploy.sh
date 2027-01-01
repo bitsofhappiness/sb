@@ -16,8 +16,27 @@ STAGING_BUCKET="${BUILD_STAGING_BUCKET:-${PROJECT_ID}-site-builder-builds}"
 SA_NAME="site-builder-sa"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 
+retry_gcloud() {
+  local max_attempts=5
+  local delay=5
+  local attempt=1
+  while true; do
+    if "$@"; then
+      return 0
+    fi
+    if [ "${attempt}" -ge "${max_attempts}" ]; then
+      echo "Command failed after ${max_attempts} attempts: $*" >&2
+      return 1
+    fi
+    echo "  [retry ${attempt}/${max_attempts}] transient error; waiting ${delay}s..."
+    sleep "${delay}"
+    delay=$((delay * 2))
+    attempt=$((attempt + 1))
+  done
+}
+
 prepare_infra() {
-  echo "1) Checking required APIs..."
+  echo "1) Checking minimal required APIs..."
   REQUIRED_APIS=(
     "run.googleapis.com"
     "cloudbuild.googleapis.com"
@@ -27,9 +46,8 @@ prepare_infra() {
     "storage.googleapis.com"
     "iam.googleapis.com"
     "cloudresourcemanager.googleapis.com"
-    "logging.googleapis.com"
   )
-  ENABLED_APIS=$(gcloud services list --enabled --project="${PROJECT_ID}" --format="value(config.name)" 2>/dev/null || echo "")
+  ENABLED_APIS=$(retry_gcloud gcloud services list --enabled --project="${PROJECT_ID}" --format="value(config.name)" 2>/dev/null || echo "")
   MISSING_APIS=()
   for API in "${REQUIRED_APIS[@]}"; do
     if ! printf "%s\n" "${ENABLED_APIS}" | grep -Fxq "${API}"; then
@@ -37,60 +55,59 @@ prepare_infra() {
     fi
   done
   if [ "${#MISSING_APIS[@]}" -gt 0 ]; then
-    echo "Enabling missing APIs: ${MISSING_APIS[*]}"
-    gcloud services enable "${MISSING_APIS[@]}" --project="${PROJECT_ID}"
+    echo "Enabling missing APIs (batched): ${MISSING_APIS[*]}"
+    retry_gcloud gcloud services enable "${MISSING_APIS[@]}" --project="${PROJECT_ID}"
+    sleep 3
   else
     echo "All required APIs are already enabled."
   fi
 
   echo "2) Creating service account (idempotent)..."
   gcloud iam service-accounts describe "${SA_EMAIL}" --project="${PROJECT_ID}" >/dev/null 2>&1 || \
-    gcloud iam service-accounts create "${SA_NAME}" \
+    retry_gcloud gcloud iam service-accounts create "${SA_NAME}" \
       --display-name="AI Site Builder Runtime SA" \
       --project="${PROJECT_ID}"
 
   echo "2b) Granting Cloud Build serviceAccountUser on ${SA_EMAIL}..."
-  PROJECT_NUMBER=$(gcloud projects describe "${PROJECT_ID}" --format="value(projectNumber)")
+  PROJECT_NUMBER=$(retry_gcloud gcloud projects describe "${PROJECT_ID}" --format="value(projectNumber)")
   BUILD_SAS=(
     "${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
     "${PROJECT_NUMBER}@cloudbuild.gserviceaccount.com"
   )
   for BUILD_SA in "${BUILD_SAS[@]}"; do
-    gcloud iam service-accounts add-iam-policy-binding "${SA_EMAIL}" \
+    retry_gcloud gcloud iam service-accounts add-iam-policy-binding "${SA_EMAIL}" \
       --project="${PROJECT_ID}" \
       --member="serviceAccount:${BUILD_SA}" \
       --role="roles/iam.serviceAccountUser" \
       --quiet >/dev/null || true
+    sleep 1
   done
 
   echo "2c) Granting serviceAccountUser on default Compute SA (${PROJECT_NUMBER}-compute@developer.gserviceaccount.com)..."
   COMPUTE_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
   for CALLER_SA in "${SA_EMAIL}" "${PROJECT_NUMBER}@cloudbuild.gserviceaccount.com"; do
-    gcloud iam service-accounts add-iam-policy-binding "${COMPUTE_SA}" \
+    retry_gcloud gcloud iam service-accounts add-iam-policy-binding "${COMPUTE_SA}" \
       --project="${PROJECT_ID}" \
       --member="serviceAccount:${CALLER_SA}" \
       --role="roles/iam.serviceAccountUser" \
       --quiet >/dev/null || true
+    sleep 1
   done
 
-  echo "3) Checking & binding IAM roles..."
+  echo "3) Checking & binding minimal IAM roles (agent grants resource roles after approval)..."
   ROLES=(
-    "roles/cloudbuild.builds.editor"
     "roles/run.developer"
+    "roles/cloudbuild.builds.editor"
     "roles/artifactregistry.writer"
     "roles/secretmanager.admin"
     "roles/aiplatform.user"
-    "roles/mcp.toolUser"
     "roles/storage.admin"
     "roles/logging.logWriter"
-    "roles/serviceusage.serviceUsageConsumer"
+    "roles/mcp.toolUser"
     "roles/serviceusage.serviceUsageAdmin"
-    "roles/cloudsql.admin"
-    "roles/datastore.owner"
-    "roles/redis.admin"
     "roles/resourcemanager.projectIamAdmin"
   )
-  EXISTING_POLICY=$(gcloud projects get-iam-policy "${PROJECT_ID}" \
+  EXISTING_POLICY=$(retry_gcloud gcloud projects get-iam-policy "${PROJECT_ID}" \
     --flatten="bindings[].members" \
     --filter="bindings.members:serviceAccount:${SA_EMAIL}" \
     --format="value(bindings.role)" 2>/dev/null || echo "")
@@ -99,9 +116,10 @@ prepare_infra() {
       echo "  [skip] ${ROLE} already bound"
     else
       echo "  [bind] ${ROLE}"
-      gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+      retry_gcloud gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
         --member="serviceAccount:${SA_EMAIL}" \
         --role="${ROLE}" --quiet >/dev/null
+      sleep 2
     fi
   done
 
