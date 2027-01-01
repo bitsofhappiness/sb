@@ -332,6 +332,131 @@ export class McpProvisioner {
     return tools;
   }
 
+  /**
+   * Lists official Google Cloud MCP tools and their inputSchemas for a given resourceKind/service.
+   * Returns a simulated catalog in local mode (when GOOGLE_CLOUD_PROJECT & MCP_AUTH_TOKEN are unset).
+   */
+  async discoverToolsForService(resourceKind: string): Promise<{
+    endpoint: string;
+    simulated: boolean;
+    tools: McpToolInfo[];
+  }> {
+    const endpoint = resolveGcpMcpEndpoint(resourceKind);
+    if (!endpoint) {
+      throw new Error(`MCP_UNKNOWN_SERVICE: No official Google MCP endpoint mapped for "${resourceKind}".`);
+    }
+    if (!process.env.GOOGLE_CLOUD_PROJECT && !process.env.MCP_AUTH_TOKEN) {
+      return {
+        endpoint,
+        simulated: true,
+        tools: [
+          {
+            name: `create_${resourceKind}`,
+            description: `Simulated local discovery for ${resourceKind} on ${endpoint}`,
+            inputSchema: {
+              type: 'object',
+              properties: { parent: { type: 'string' }, name: { type: 'string' } },
+              required: ['parent'],
+            },
+          },
+        ],
+      };
+    }
+    const tools = await this.listTools(endpoint);
+    return { endpoint, simulated: false, tools };
+  }
+
+  /**
+   * Approval-gated dynamic MCP tool invocation used by the OrchestratorAgent.
+   * Allows the AI to read the real tool schema from discoverToolsForService(), construct valid
+   * arguments, and self-correct any validation errors without bypassing the HMAC approval gate.
+   */
+  async callApprovedTool(params: {
+    briefId: string;
+    approvalId: string;
+    resourceKind: string;
+    toolName: string;
+    args: Record<string, unknown>;
+  }): Promise<{
+    ok: boolean;
+    endpoint: string;
+    simulated: boolean;
+    isError?: boolean;
+    result?: unknown;
+    error?: string;
+  }> {
+    if (!params.approvalId) {
+      throw new Error(
+        `COST_APPROVAL_REQUIRED: Cannot call MCP tool "${params.toolName}" without an approvalId.`
+      );
+    }
+    const valid = await this.approvalLog.hasValidApproval(params.briefId, params.approvalId);
+    if (!valid) {
+      throw new Error(
+        `COST_APPROVAL_INVALID: Signature verification failed for ${params.approvalId}.`
+      );
+    }
+
+    const endpoint = resolveGcpMcpEndpoint(params.resourceKind);
+    if (!endpoint) {
+      return {
+        ok: false,
+        endpoint: 'none',
+        simulated: false,
+        error: `No official Google MCP endpoint mapped for "${params.resourceKind}".`,
+      };
+    }
+
+    if (!process.env.GOOGLE_CLOUD_PROJECT && !process.env.MCP_AUTH_TOKEN) {
+      return {
+        ok: true,
+        endpoint,
+        simulated: true,
+        result: {
+          message: `Local mode simulated call to ${params.toolName} on ${endpoint}`,
+          arguments: params.args,
+        },
+      };
+    }
+
+    const rpc = await this.sendRpc(endpoint, {
+      jsonrpc: '2.0',
+      id: params.approvalId,
+      method: 'tools/call',
+      params: {
+        name: params.toolName,
+        arguments: params.args,
+      },
+    });
+
+    if (rpc?.result?.isError) {
+      const errText = redactText(JSON.stringify(rpc.result.content ?? rpc.result));
+      if (/already exists|ALREADY_EXISTS/i.test(errText)) {
+        return {
+          ok: true,
+          endpoint,
+          simulated: false,
+          result: { status: 'ALREADY_EXISTS', details: errText },
+        };
+      }
+      return {
+        ok: false,
+        endpoint,
+        simulated: false,
+        isError: true,
+        error: errText,
+        result: rpc.result,
+      };
+    }
+
+    return {
+      ok: true,
+      endpoint,
+      simulated: false,
+      result: rpc?.result,
+    };
+  }
+
   async provisionApprovedResource(
     briefId: string,
     action: BuildBriefCostAction

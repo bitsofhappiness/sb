@@ -7,8 +7,7 @@ import { GitEngine } from '../git/gitEngine';
 import { JobTracker } from '../build/jobTracker';
 import { CloudBuildDeployer } from '../build/cloudBuild';
 import { Planner } from '../agent/planner';
-import { CodingAgent } from '../agent/builder';
-import { VertexLlmClient } from '../agent/llmClient';
+import type { OrchestratorAgent } from '../agent/orchestrator';
 import { CostApprovalLog } from '../agent/costApprovalLog';
 import { McpProvisioner } from '../mcp/provisioner';
 import { IamGranter } from '../mcp/iamGranter';
@@ -22,6 +21,7 @@ export interface PlatformDependencies {
   jobTracker: JobTracker;
   deployer: CloudBuildDeployer;
   planner: Planner;
+  orchestrator: OrchestratorAgent;
   approvalLog: CostApprovalLog;
   provisioner: McpProvisioner;
   iamGranter: IamGranter;
@@ -77,9 +77,8 @@ export async function registerPlatformApiRoutes(
     jobTracker,
     deployer,
     planner,
+    orchestrator,
     approvalLog,
-    provisioner,
-    iamGranter,
   } = deps;
 
   app.get('/settings', async () => {
@@ -287,101 +286,56 @@ export async function registerPlatformApiRoutes(
     const job = jobTracker.createJob(approvedBrief.briefId, approvedBrief.summary);
     planner.markConsumed(approvedBrief.briefId);
 
-    // Run build pipeline asynchronously with SSE progress updates
+    // Run full agentic orchestrator harness asynchronously with SSE progress updates
     void (async () => {
       try {
         const config = await getRepoConfig(secretStore);
         const token = await secretStore.getLatest(SECRET_NAMES.GIT_TOKEN);
         const workspaceDir = path.join(os.tmpdir(), 'workspaces', job.jobId);
 
-        jobTracker.emit(job.jobId, 'CODING', `Preparing workspace for brief ${approvedBrief.briefId}...`);
-
-        for (const action of approvedBrief.costActions) {
-          const iam = await iamGranter.ensureApprovedRoles(approvedBrief.briefId, action);
-          if (iam.granted.length > 0) {
-            jobTracker.emit(
-              job.jobId,
-              'CODING',
-              `[IAM] ${iam.simulated ? 'Simulated grant' : 'Granted'} ${iam.granted.join(', ')} (approval ${action.approvalId})`
-            );
-          } else if (iam.alreadyBound.length > 0) {
-            jobTracker.emit(
-              job.jobId,
-              'CODING',
-              `[IAM] Already bound: ${iam.alreadyBound.join(', ')}`
-            );
-          }
-          const prov = await provisioner.provisionApprovedResource(approvedBrief.briefId, action);
-          jobTracker.emit(job.jobId, 'CODING', `MCP (${prov.status}): ${prov.details}`);
-        }
+        jobTracker.emit(
+          job.jobId,
+          'CODING',
+          `Starting OrchestratorAgent harness for brief ${approvedBrief.briefId}...`
+        );
 
         let workspaceDirForBuild: string | undefined;
         if (config.repoUrl) {
           await gitEngine.cloneRepo(config.repoUrl, workspaceDir, config.defaultBranch, token);
           await gitEngine.createBranch(workspaceDir, job.branch);
-
-          const agent = new CodingAgent(
-            workspaceDir,
-            new VertexLlmClient({
-              resolveConfig: async () => {
-                const [latest, apiKey] = await Promise.all([
-                  getRepoConfig(secretStore),
-                  secretStore.getLatest(SECRET_NAMES.GEMINI_API_KEY),
-                ]);
-                return {
-                  provider: latest.llmProvider,
-                  apiKey: apiKey ?? undefined,
-                  model: latest.geminiModel,
-                  location: latest.vertexLocation,
-                  generationConfig: latest.generationConfig,
-                };
-              },
-            })
-          );
-          jobTracker.emit(job.jobId, 'TESTING', 'Running autonomous coding & verification loop...');
-          const res = await agent.executeBrief(approvedBrief, approvalLog, (msg) =>
-            jobTracker.emit(job.jobId, 'TESTING', msg)
-          );
-          if (!res.passed) {
-            jobTracker.emit(job.jobId, 'FAILED', 'Verification suite failed after max retries.', {
-              error: res.lastOutput.slice(-1500),
-            });
-            return;
-          }
-
-          jobTracker.emit(job.jobId, 'PUSHING', `Pushing branch ${job.branch} to remote...`);
-          const sha = await gitEngine.commitAndPushBranch(
-            workspaceDir,
-            job.branch,
-            `origin/${config.defaultBranch}`,
-            approvedBrief.summary,
-            approvedBrief.briefId,
-            token
-          );
-          jobTracker.markCommit(job.jobId, sha);
           workspaceDirForBuild = workspaceDir;
         } else {
           jobTracker.emit(
             job.jobId,
-            'TESTING',
-            'No Git repoUrl configured; skipping remote clone/push in preview simulation.'
+            'CODING',
+            'No Git repoUrl configured; running Orchestrator in simulation mode.'
           );
         }
 
-        jobTracker.emit(job.jobId, 'BUILDING', 'Starting Cloud Build...');
-        const preview = await deployer.buildAndDeployPreview({
+        const result = await orchestrator.executeApprovedBrief({
+          brief: approvedBrief,
           jobId: job.jobId,
-          repoUrl: config.repoUrl,
           branch: job.branch,
           workspaceDir: workspaceDirForBuild,
-          onLog: (msg) => jobTracker.emit(job.jobId, 'DEPLOYING_PREVIEW', msg),
+          repoUrl: config.repoUrl,
+          defaultBranch: config.defaultBranch,
+          gitToken: token,
+          onPhase: (phase, log, extra) => jobTracker.emit(job.jobId, phase, log, extra),
+          onCommit: (sha) => jobTracker.markCommit(job.jobId, sha),
         });
+
+        if (!result.passed || !result.preview) {
+          jobTracker.emit(job.jobId, 'FAILED', result.summary || 'Orchestrator build failed.', {
+            error: result.error,
+          });
+          return;
+        }
 
         jobTracker.emit(
           job.jobId,
           'READY_FOR_PREVIEW',
-          `Preview ready at ${preview.previewUrl}`,
-          { previewUrl: preview.previewUrl, revisionName: preview.revisionName }
+          `${result.summary}\nPreview ready at ${result.preview.previewUrl}`,
+          { previewUrl: result.preview.previewUrl, revisionName: result.preview.revisionName }
         );
       } catch (err: any) {
         jobTracker.emit(job.jobId, 'FAILED', redactText(err?.message ?? String(err)), {

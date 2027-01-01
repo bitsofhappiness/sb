@@ -10,6 +10,7 @@ import { JobTracker } from './build/jobTracker';
 import { CloudBuildDeployer } from './build/cloudBuild';
 import { VertexLlmClient } from './agent/llmClient';
 import { Planner } from './agent/planner';
+import { OrchestratorAgent } from './agent/orchestrator';
 import { CostApprovalLog } from './agent/costApprovalLog';
 import { McpProvisioner } from './mcp/provisioner';
 import { IamGranter } from './mcp/iamGranter';
@@ -77,13 +78,21 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
     }
   };
 
+  const llmClient = new VertexLlmClient({ resolveConfig: resolveLlmConfig });
   const gitEngine = new GitEngine();
   const jobTracker = new JobTracker(options.secretStore);
   const deployer = new CloudBuildDeployer();
-  const planner = new Planner(new VertexLlmClient({ resolveConfig: resolveLlmConfig }));
+  const planner = new Planner(llmClient);
   const approvalLog = new CostApprovalLog(repoRoot, signingSecret);
   const provisioner = new McpProvisioner(approvalLog);
   const iamGranter = new IamGranter(approvalLog);
+  const orchestrator = new OrchestratorAgent(llmClient, {
+    approvalLog,
+    provisioner,
+    iamGranter,
+    gitEngine,
+    deployer,
+  });
 
   // Unauthenticated platform liveness/readiness probe for Cloud Run
   app.get('/__healthz', async () => {
@@ -105,6 +114,7 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
         jobTracker,
         deployer,
         planner,
+        orchestrator,
         approvalLog,
         provisioner,
         iamGranter,

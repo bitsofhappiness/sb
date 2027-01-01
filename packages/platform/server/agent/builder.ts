@@ -12,10 +12,27 @@ const execFileAsync = promisify(execFile);
 
 export const MAX_AGENT_ITERATIONS = 10;
 export const MAX_TOOL_TURNS = 100;
+export const MAX_SUBAGENT_HISTORY = 30;
 
 export interface BuilderToolResult {
   ok: boolean;
   output: string;
+}
+
+export interface SubAgentResult {
+  passed: boolean;
+  iterations: number;
+  summary: string;
+  lastOutput: string;
+  filesModified: string[];
+  history: ConversationContent[];
+}
+
+function trimHistory(history: ConversationContent[]): ConversationContent[] {
+  if (history.length <= MAX_SUBAGENT_HISTORY) {
+    return history;
+  }
+  return [history[0], ...history.slice(-(MAX_SUBAGENT_HISTORY - 1))];
 }
 
 const AGENT_TOOLS: ToolDeclaration[] = [
@@ -261,8 +278,149 @@ export class CodingAgent {
   }
 
   /**
+   * Executes a delegated coding task while preserving and returning the sub-agent's
+   * conversation history so follow-up modifications retain full repository context.
+   */
+  async executeTask(params: {
+    task: string;
+    contextNotes?: string;
+    history?: ConversationContent[];
+    onLog?: (msg: string) => void;
+  }): Promise<SubAgentResult> {
+    const filesModified = new Set<string>();
+    const history: ConversationContent[] = params.history ? [...params.history] : [];
+    let lastOutput = '';
+    let summary = '';
+    let checkFailures = 0;
+    let lastCheckPassed = false;
+
+    if (this.llm) {
+      const systemPrompt = [
+        'You are the autonomous AI Site Builder coding sub-agent and a specialist Google Cloud Platform (GCP) engineer.',
+        'You work under the Orchestrator agent and maintain your own conversation history across modifications.',
+        'HARD CONSTRAINT: This repository is a fixed Node.js (TypeScript) + Fastify monolith. Never switch languages, runtimes, or frameworks (do not propose or scaffold Python, Go, Next.js, or separate frontend apps); build strictly inside the existing src/ structure.',
+        'Design and implement solutions primarily using GCP-native resources and official Google Cloud SDKs (Cloud Run, Firestore, Cloud SQL, AlloyDB, Spanner, Memorystore/Redis, Cloud Storage, BigQuery, Pub/Sub, Cloud Tasks, Secret Manager, and Vertex AI) rather than third-party SaaS alternatives.',
+        'Use environment variables for service config and rely on Application Default Credentials (ADC) on Cloud Run — never hardcode secrets or tokens.',
+        'Edit files ONLY inside src/ (never modify protected platform files, Dockerfile, app.json, deploy.sh, .agentignore, .github/workflows/, or .ai/cost-approvals.jsonl).',
+        'Use list_files and read_file first when you need fresh context.',
+        'When adding or changing pages, APIs, or behavior, add or update matching tests under src/tests/ (without weakening protected platform security assertions).',
+        'After making edits, call run_checks() to verify build, lint, and tests.',
+        'If run_checks() fails, inspect the error output, fix the code, and re-run run_checks() until it passes. give 1 line summary of every error and your approach to fix it',
+      ].join(' ');
+
+      const promptParts = [params.task];
+      if (params.contextNotes) {
+        promptParts.push(
+          `\nContext from Orchestrator (provisioned resources, env vars, notes):\n${params.contextNotes}`
+        );
+      }
+
+      history.push({
+        role: 'user',
+        parts: [{ text: promptParts.join('\n') }],
+      });
+
+      for (let turn = 1; turn <= MAX_TOOL_TURNS; turn++) {
+        const res = await this.llm.generateWithTools({
+          systemPrompt,
+          contents: history,
+          tools: AGENT_TOOLS,
+        });
+
+        if (res.text) {
+          summary = res.text;
+          params.onLog?.(`[coding-agent] ${res.text.slice(0, 300)}`);
+        }
+
+        if (res.toolCalls.length === 0) {
+          history.push(res.modelContent);
+          break;
+        }
+
+        history.push(res.modelContent);
+        const toolResponses: ConversationContent['parts'] = [];
+
+        for (const call of res.toolCalls) {
+          params.onLog?.(`[coding-tool] ${call.name}(${JSON.stringify(call.args).slice(0, 120)})`);
+          const result = await this.dispatchTool(call.name, call.args, filesModified);
+          if (call.name === 'run_checks') {
+            lastOutput = String(result.output ?? result.error ?? '');
+            lastCheckPassed = Boolean(result.ok);
+            if (!lastCheckPassed) {
+              checkFailures++;
+              params.onLog?.(
+                `Checks failed (${checkFailures}/${MAX_AGENT_ITERATIONS}):\n${lastOutput.slice(0, 1800)}`
+              );
+            } else {
+              params.onLog?.('All checks (build, lint, test) passed.');
+            }
+          }
+          toolResponses.push({
+            functionResponse: {
+              name: call.name,
+              response: result,
+            },
+          });
+        }
+
+        history.push({ role: 'user', parts: toolResponses });
+
+        if (checkFailures >= MAX_AGENT_ITERATIONS) {
+          return {
+            passed: false,
+            iterations: checkFailures,
+            summary: summary || 'Coding sub-agent hit max verification retries.',
+            lastOutput,
+            filesModified: Array.from(filesModified),
+            history: trimHistory(history),
+          };
+        }
+      }
+    }
+
+    if (lastCheckPassed) {
+      return {
+        passed: true,
+        iterations: Math.max(1, checkFailures),
+        summary: summary || 'Implementation completed and all checks passed.',
+        lastOutput,
+        filesModified: Array.from(filesModified),
+        history: trimHistory(history),
+      };
+    }
+
+    // Final verification pass
+    for (let iteration = checkFailures + 1; iteration <= MAX_AGENT_ITERATIONS; iteration++) {
+      params.onLog?.(`Verification iteration ${iteration}/${MAX_AGENT_ITERATIONS}...`);
+      const result = await this.runChecks();
+      lastOutput = result.output;
+      if (result.ok) {
+        params.onLog?.('All checks (build, lint, test) passed.');
+        return {
+          passed: true,
+          iterations: iteration,
+          summary: summary || 'Verification passed.',
+          lastOutput,
+          filesModified: Array.from(filesModified),
+          history: trimHistory(history),
+        };
+      }
+      params.onLog?.(`Checks failed on iteration ${iteration}:\n${result.output.slice(0, 1800)}`);
+    }
+
+    return {
+      passed: false,
+      iterations: MAX_AGENT_ITERATIONS,
+      summary: summary || 'Verification suite failed after max retries.',
+      lastOutput,
+      filesModified: Array.from(filesModified),
+      history: trimHistory(history),
+    };
+  }
+
+  /**
    * Executes the autonomous Gemini tool-calling coding loop with bounded verification retries
-   * (max 5 failed check attempts) against an approved BuildBrief.
+   * against an approved BuildBrief.
    */
   async executeBrief(
     brief: BuildBrief,
@@ -280,120 +438,16 @@ export class CodingAgent {
       await this.installPackage(pkg);
     }
 
-    const filesModified = new Set<string>();
-    let lastOutput = '';
-    let checkFailures = 0;
-    let lastCheckPassed = false;
-
-    if (this.llm) {
-      const systemPrompt = [
-        'You are the autonomous AI Site Builder coding agent and a specialist Google Cloud Platform (GCP) engineer.',
-        'HARD CONSTRAINT: This repository is a fixed Node.js (TypeScript) + Fastify monolith. Never switch languages, runtimes, or frameworks (do not propose or scaffold Python, Go, Next.js, or separate frontend apps); build strictly inside the existing src/ structure.',
-        'Design and implement solutions primarily using GCP-native resources and official Google Cloud SDKs (Cloud Run, Firestore, Cloud SQL, AlloyDB, Spanner, Memorystore/Redis, Cloud Storage, BigQuery, Pub/Sub, Cloud Tasks, Secret Manager, and Vertex AI) rather than third-party SaaS alternatives.',
-        'Use environment variables for service config and rely on Application Default Credentials (ADC) on Cloud Run — never hardcode secrets or tokens.',
-        'Implement the approved BuildBrief cleanly by editing files ONLY inside src/ (never modify protected platform files, Dockerfile, app.json, deploy.sh, .agentignore, .github/workflows/, or .ai/cost-approvals.jsonl).',
-        'Use list_files and read_file first to understand the existing starter site.',
-        'When adding or changing pages, APIs, or behavior, add or update matching tests under src/tests/ (without weakening protected platform security assertions).',
-        'After making edits, call run_checks() to verify build, lint, and tests.',
-        'If run_checks() fails, inspect the error output, fix the code, and re-run run_checks() until it passes. give 1 line summary of every error and your approach to fix it',
-      ].join(' ');
-
-      const contents: ConversationContent[] = [
-        {
-          role: 'user',
-          parts: [
-            {
-              text: `Implement this approved BuildBrief:\n${JSON.stringify(brief, null, 2)}`,
-            },
-          ],
-        },
-      ];
-
-      for (let turn = 1; turn <= MAX_TOOL_TURNS; turn++) {
-        const res = await this.llm.generateWithTools({
-          systemPrompt,
-          contents,
-          tools: AGENT_TOOLS,
-        });
-
-        if (res.text) {
-          onLog?.(`[agent] ${res.text.slice(0, 300)}`);
-        }
-
-        if (res.toolCalls.length === 0) {
-          break;
-        }
-
-        contents.push(res.modelContent);
-        const toolResponses: ConversationContent['parts'] = [];
-
-        for (const call of res.toolCalls) {
-          onLog?.(`[tool] ${call.name}(${JSON.stringify(call.args).slice(0, 120)})`);
-          const result = await this.dispatchTool(call.name, call.args, filesModified);
-          if (call.name === 'run_checks') {
-            lastOutput = String(result.output ?? result.error ?? '');
-            lastCheckPassed = Boolean(result.ok);
-            if (!lastCheckPassed) {
-              checkFailures++;
-              onLog?.(
-                `Checks failed (${checkFailures}/${MAX_AGENT_ITERATIONS}):\n${lastOutput.slice(0, 1800)}`
-              );
-            } else {
-              onLog?.('All checks (build, lint, test) passed.');
-            }
-          }
-          toolResponses.push({
-            functionResponse: {
-              name: call.name,
-              response: result,
-            },
-          });
-        }
-
-        contents.push({ role: 'user', parts: toolResponses });
-
-        if (checkFailures >= MAX_AGENT_ITERATIONS) {
-          return {
-            passed: false,
-            iterations: checkFailures,
-            lastOutput,
-            filesModified: Array.from(filesModified),
-          };
-        }
-      }
-    }
-
-    if (lastCheckPassed) {
-      return {
-        passed: true,
-        iterations: Math.max(1, checkFailures),
-        lastOutput,
-        filesModified: Array.from(filesModified),
-      };
-    }
-
-    // Final verification pass
-    for (let iteration = checkFailures + 1; iteration <= MAX_AGENT_ITERATIONS; iteration++) {
-      onLog?.(`Verification iteration ${iteration}/${MAX_AGENT_ITERATIONS}...`);
-      const result = await this.runChecks();
-      lastOutput = result.output;
-      if (result.ok) {
-        onLog?.('All checks (build, lint, test) passed.');
-        return {
-          passed: true,
-          iterations: iteration,
-          lastOutput,
-          filesModified: Array.from(filesModified),
-        };
-      }
-      onLog?.(`Checks failed on iteration ${iteration}:\n${result.output.slice(0, 1800)}`);
-    }
+    const res = await this.executeTask({
+      task: `Implement this approved BuildBrief:\n${JSON.stringify(brief, null, 2)}`,
+      onLog,
+    });
 
     return {
-      passed: false,
-      iterations: MAX_AGENT_ITERATIONS,
-      lastOutput,
-      filesModified: Array.from(filesModified),
+      passed: res.passed,
+      iterations: res.iterations,
+      lastOutput: res.lastOutput,
+      filesModified: res.filesModified,
     };
   }
 }
