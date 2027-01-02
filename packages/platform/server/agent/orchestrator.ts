@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import type { BuildBrief, JobPhase } from '../types';
 import { redactText } from '../redact';
 import type { ConversationContent, ILlmClient, ToolDeclaration } from './llmClient';
@@ -12,6 +14,30 @@ export const MAX_ORCHESTRATOR_TURNS = 40;
 const MAX_ORCHESTRATOR_HISTORY = 40;
 
 const ORCHESTRATOR_TOOLS: ToolDeclaration[] = [
+  {
+    name: 'list_files',
+    description:
+      'Read-only: list files and directories in the workspace repository (defaults to recursive=true so you get the full file tree in one call).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        directory: { type: 'STRING', description: 'Relative directory path (default ".")' },
+        recursive: { type: 'BOOLEAN', description: 'Recursively list nested files (default true)' },
+      },
+    },
+  },
+  {
+    name: 'read_file',
+    description:
+      'Read-only: read a text file from the workspace repository (start with src/APP_README.md to understand the current app).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        path: { type: 'STRING', description: 'Relative file path to read' },
+      },
+      required: ['path'],
+    },
+  },
   {
     name: 'iam_grant_roles',
     description:
@@ -217,14 +243,24 @@ export class OrchestratorAgent {
     let finalSummary = '';
     const provisionedNotes: string[] = [];
 
+    let appReadme = '';
+    if (workspaceDir) {
+      try {
+        appReadme = await fs.readFile(path.join(workspaceDir, 'src', 'APP_README.md'), 'utf8');
+      } catch {
+        appReadme = '';
+      }
+    }
+
     const systemPrompt = [
-      'You are the master Orchestrator Agent of the AI Site Builder harness on Google Cloud Run.',
-      'You are a specialist GCP architect overseeing an approved BuildBrief execution end-to-end.',
-      'HARD CONSTRAINT: This repository is a fixed Node.js (TypeScript) + Fastify monolith under src/. Never switch languages, runtimes, or frameworks.',
-      'Your tools are: iam_grant_roles, mcp_list_tools, mcp_call_tool, delegate_to_coding_agent, run_verification, git_commit_and_push, deploy_preview, and finish_build.',
+      'You are the master Orchestrator Agent & specialist GCP Architect of the AI Site Builder harness running on Google Cloud Run.',
+      'Application being edited: a single-tenant Node.js 22 (TypeScript) + Fastify 5 monolith. Customer code lives strictly under src/ (src/mode.json, src/app.ts, src/pages/, src/api/, src/public/, src/tests/, src/APP_README.md). Platform code under packages/platform/ is LOCKED.',
+      'HARD CONSTRAINT: Never switch languages, runtimes, or frameworks. Design and build strictly inside the existing Node.js/TypeScript + Fastify codebase using GCP-native resources and official Google Cloud SDKs.',
+      'Your tools are: list_files, read_file, iam_grant_roles, mcp_list_tools, mcp_call_tool, delegate_to_coding_agent, run_verification, git_commit_and_push, deploy_preview, and finish_build.',
       'Standard workflow after the user signs off on the BuildBrief:',
+      '0. Use list_files / read_file (starting with src/APP_README.md) if you need to inspect existing pages, APIs, or structure before planning edits.',
       '1. For every costAction in the brief: call iam_grant_roles with its exact approvalId & requiredRoles, then call mcp_list_tools(resourceKind) to inspect the REAL Google Cloud MCP tool schema, then call mcp_call_tool with schema-valid arguments (using projectId and deployment region). If an MCP call returns a validation error, read the error, fix the arguments, and retry yourself before giving up.',
-      '2. Call delegate_to_coding_agent with the BuildBrief requirements and contextNotes containing any provisioned resource IDs/env vars. The coding sub-agent retains its own conversation history across modifications.',
+      '2. Call delegate_to_coding_agent with the BuildBrief requirements and contextNotes containing any provisioned resource IDs/env vars. Remind it to keep src/APP_README.md up to date as shared context between sessions. The coding sub-agent retains its own conversation history across modifications.',
       '3. Ensure run_verification passes (delegate fixes back to delegate_to_coding_agent if needed).',
       '4. Call git_commit_and_push with a clear plain-language summary.',
       '5. Call deploy_preview to stage a no-traffic preview revision on Cloud Run.',
@@ -236,6 +272,9 @@ export class OrchestratorAgent {
       `Execute approved BuildBrief ${brief.briefId} (job ${jobId}, branch ${branch}).`,
       `GCP Project: ${process.env.GOOGLE_CLOUD_PROJECT ?? 'local-mode'}, Region: ${process.env.CLOUD_RUN_REGION ?? 'us-central1'}.`,
       `Git workspace attached: ${workspaceDir ? 'yes' : 'no (simulation mode)'}.`,
+      appReadme
+        ? `\nCurrent Application Context (src/APP_README.md):\n${appReadme.slice(0, 4000)}`
+        : '',
       brief.requirements
         ? `\nAgreed Requirements & Spec:\n${brief.requirements}`
         : '',
@@ -258,6 +297,23 @@ export class OrchestratorAgent {
     ): Promise<Record<string, unknown>> => {
       try {
         switch (name) {
+          case 'list_files': {
+            if (!codingAgent) {
+              return { ok: true, files: [], note: 'No Git workspace attached in simulation mode.' };
+            }
+            const dir = typeof args.directory === 'string' ? args.directory : '.';
+            const recursive = typeof args.recursive === 'boolean' ? args.recursive : true;
+            return { ok: true, files: await codingAgent.listFiles(dir, recursive) };
+          }
+
+          case 'read_file': {
+            if (!codingAgent) {
+              return { ok: false, error: 'No Git workspace attached in simulation mode.' };
+            }
+            const filePath = String(args.path ?? '');
+            return { ok: true, content: await codingAgent.readFile(filePath) };
+          }
+
           case 'iam_grant_roles': {
             const resourceKind = String(args.resourceKind ?? '');
             const approvalId = String(args.approvalId ?? '');

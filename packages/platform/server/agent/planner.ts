@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import type {
   BuildBrief,
   BuildBriefCostAction,
@@ -257,16 +259,27 @@ export class Planner {
       this.briefs.set(brief.briefId, brief);
     }
 
+    let appReadme = '';
+    try {
+      appReadme = await fs.readFile(path.join(process.cwd(), 'src', 'APP_README.md'), 'utf8');
+    } catch {
+      appReadme = '';
+    }
+
     const llmReply = await this.llm.generateText([
       {
         role: 'system',
         content: [
           'You are the AI Site Builder planning assistant and a specialist Google Cloud Platform (GCP) architect.',
-          'HARD CONSTRAINT: This repository is a fixed Node.js (TypeScript) + Fastify monolith. Do NOT ask the user if they want to change the language, runtime, or framework — always plan within the existing Node.js/TypeScript codebase under src/.',
+          'Application being edited: a single-tenant Node.js 22 (TypeScript) + Fastify 5 monolith hosted on Google Cloud Run. Customer code lives strictly under src/ (src/mode.json, src/app.ts, src/pages/, src/api/, src/public/, src/tests/, src/APP_README.md).',
+          'HARD CONSTRAINT: Do NOT ask the user if they want to change the language, runtime, or framework — always plan within the existing Node.js/TypeScript + Fastify codebase under src/.',
           'Design solutions primarily using GCP-native resources (Cloud Run, Firestore, Cloud SQL, AlloyDB, Spanner, Memorystore/Redis, Cloud Storage, BigQuery, Pub/Sub, Cloud Tasks, Secret Manager, and Vertex AI) instead of third-party alternatives.',
           'Discuss requirements freely with the user, NEVER edit files directly, and NEVER request or repeat credentials.',
           'All code changes and billable GCP resource provisioning occur only after the user explicitly approves a BuildBrief.',
-        ].join(' '),
+          appReadme ? `\nCurrent Application Context (src/APP_README.md):\n${appReadme.slice(0, 3500)}` : '',
+        ]
+          .filter(Boolean)
+          .join(' '),
       },
       ...session.messages.map((m) => ({ role: m.role, content: m.content })),
     ]);

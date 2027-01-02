@@ -94,12 +94,23 @@ export function resolveGcpMcpEndpoint(resourceKind: string): string | null {
 }
 
 export function deriveResourceName(prefix: string, specOrPurpose: string): string {
+  const cleanPrefix = prefix
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'site-db';
   const slug = specOrPurpose
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 24);
-  return slug ? `${prefix}-${slug}` : `${prefix}-main`;
+    .slice(0, 24)
+    .replace(/-+$/g, '');
+  const combined = (slug ? `${cleanPrefix}-${slug}` : `${cleanPrefix}-main`)
+    .replace(/[^a-z0-9-]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 63)
+    .replace(/-+$/g, '');
+  return combined.length >= 4 ? combined : 'site-db-main';
 }
 
 /**
@@ -419,15 +430,26 @@ export class McpProvisioner {
       };
     }
 
-    const rpc = await this.sendRpc(endpoint, {
-      jsonrpc: '2.0',
-      id: params.approvalId,
-      method: 'tools/call',
-      params: {
-        name: params.toolName,
-        arguments: params.args,
-      },
-    });
+    let rpc: JsonRpcResponse | null;
+    try {
+      rpc = await this.sendRpc(endpoint, {
+        jsonrpc: '2.0',
+        id: params.approvalId,
+        method: 'tools/call',
+        params: {
+          name: params.toolName,
+          arguments: params.args,
+        },
+      });
+    } catch (err: any) {
+      return {
+        ok: false,
+        endpoint,
+        simulated: false,
+        isError: true,
+        error: redactText(err?.message ?? String(err)),
+      };
+    }
 
     if (rpc?.result?.isError) {
       const errText = redactText(JSON.stringify(rpc.result.content ?? rpc.result));

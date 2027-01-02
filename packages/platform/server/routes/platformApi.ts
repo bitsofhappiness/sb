@@ -89,6 +89,15 @@ export async function registerPlatformApiRoutes(
       secretStore.getLatest(SECRET_NAMES.ADMIN_HASH),
     ]);
     const hasGeminiApiKey = Boolean(geminiApiKey || process.env.GEMINI_API_KEY);
+    let commitSha = process.env.GIT_COMMIT_SHA?.trim() || '';
+    if (!commitSha || commitSha === 'unknown') {
+      try {
+        const hist = await gitEngine.getHistory(deps.repoRoot, 1);
+        commitSha = hist[0]?.sha?.slice(0, 7) || 'unknown';
+      } catch {
+        commitSha = 'unknown';
+      }
+    }
     return {
       repoUrl: config.repoUrl,
       defaultBranch: config.defaultBranch,
@@ -100,6 +109,8 @@ export async function registerPlatformApiRoutes(
       hasGitToken: Boolean(gitToken),
       hasGeminiApiKey,
       mustRotatePassword: !adminHash,
+      version: process.env.npm_package_version ?? '2.0.0',
+      commitSha,
     };
   });
 

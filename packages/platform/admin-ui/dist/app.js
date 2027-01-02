@@ -296,6 +296,10 @@
       $('token-status').textContent = s.hasGitToken ? 'A GitHub token is currently saved in Secret Manager.' : '';
       $('api-key-status').textContent = s.hasGeminiApiKey ? 'A Gemini API key is currently saved in Secret Manager.' : '';
       $('rotation-banner').classList.toggle('hidden', !s.mustRotatePassword);
+      const versionBadge = $('deployed-version');
+      if (versionBadge) {
+        versionBadge.textContent = `v${s.version || '2.0.0'} · ${s.commitSha || 'unknown'}`;
+      }
     } catch (err) {
       console.error(err);
     }
