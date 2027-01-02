@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { BuildBrief } from '../types';
@@ -70,6 +71,35 @@ const AGENT_TOOLS: ToolDeclaration[] = [
         content: { type: 'STRING', description: 'Complete file content' },
       },
       required: ['path', 'content'],
+    },
+  },
+  {
+    name: 'replace_in_file',
+    description:
+      'Make a targeted exact-string replacement inside an existing file in the customer code zone (preferred for small single-line fixes instead of rewriting the whole file).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        path: { type: 'STRING', description: 'Relative file path to edit' },
+        target: { type: 'STRING', description: 'Exact existing text to replace' },
+        replacement: { type: 'STRING', description: 'New replacement text' },
+      },
+      required: ['path', 'target', 'replacement'],
+    },
+  },
+  {
+    name: 'apply_patch',
+    description:
+      'Apply a standard unified diff patch (git diff format with --- a/path, +++ b/path, and @@ hunks) to modify one or more existing files in the customer code zone without rewriting whole files. Protected platform paths are rejected.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        patch: {
+          type: 'STRING',
+          description: 'Unified diff string using a/ and b/ prefixes',
+        },
+      },
+      required: ['patch'],
     },
   },
   {
@@ -161,6 +191,128 @@ export class CodingAgent {
     return { ok: true, output: `Wrote ${relativePath}` };
   }
 
+  async replaceInFile(
+    relativePath: string,
+    targetText: string,
+    replacement: string
+  ): Promise<BuilderToolResult> {
+    const targetPath = assertWritablePath(this.workspaceRoot, relativePath);
+    const existing = await fs.readFile(targetPath, 'utf8');
+    if (!existing.includes(targetText)) {
+      return {
+        ok: false,
+        output: `TARGET_NOT_FOUND in ${relativePath}. Call read_file("${relativePath}") to copy the exact existing text.`,
+      };
+    }
+    const updated = existing.replace(targetText, () => replacement);
+    await fs.writeFile(targetPath, updated, 'utf8');
+    return { ok: true, output: `Updated ${relativePath}` };
+  }
+
+  private extractPatchPaths(patch: string): string[] {
+    const paths = new Set<string>();
+    for (const line of patch.split('\n')) {
+      const diffMatch = /^diff --git a\/(.+?) b\/(.+?)$/.exec(line);
+      if (diffMatch) {
+        paths.add(diffMatch[1].trim());
+        paths.add(diffMatch[2].trim());
+        continue;
+      }
+      const fileMatch = /^(?:---|\+\+\+) [ab]\/(.+?)(?:\t.*)?$/.exec(line);
+      if (fileMatch) {
+        const candidate = fileMatch[1].trim();
+        if (candidate !== '/dev/null') {
+          paths.add(candidate);
+        }
+      }
+    }
+    return Array.from(paths);
+  }
+
+  async applyPatch(patch: string): Promise<{ ok: boolean; output: string; files: string[] }> {
+    const normalizedPatch = patch.endsWith('\n') ? patch : `${patch}\n`;
+    const targetPaths = this.extractPatchPaths(normalizedPatch);
+    if (targetPaths.length === 0) {
+      return {
+        ok: false,
+        output: 'INVALID_PATCH: No file headers (--- a/... / +++ b/...) found in patch.',
+        files: [],
+      };
+    }
+
+    // Layer 1 guard: validate EVERY touched path before invoking git apply.
+    for (const relPath of targetPaths) {
+      assertWritablePath(this.workspaceRoot, relPath);
+    }
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sb-patch-'));
+    const patchFile = path.join(tmpDir, 'change.patch');
+    await fs.writeFile(patchFile, normalizedPatch, 'utf8');
+    try {
+      await execFileAsync(
+        'git',
+        ['apply', '--whitespace=nowarn', '--unidiff-zero', '--check', patchFile],
+        { cwd: this.workspaceRoot }
+      );
+      await execFileAsync(
+        'git',
+        ['apply', '--whitespace=nowarn', '--unidiff-zero', patchFile],
+        { cwd: this.workspaceRoot }
+      );
+      return {
+        ok: true,
+        output: `Applied patch to: ${targetPaths.join(', ')}`,
+        files: targetPaths,
+      };
+    } catch (err: any) {
+      const msg = redactText(
+        [err?.message, err?.stdout, err?.stderr].filter(Boolean).join('\n')
+      );
+      return {
+        ok: false,
+        output: `PATCH_FAILED: ${msg}\nCall read_file and use replace_in_file if line context drifted.`,
+        files: [],
+      };
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  private async extractTsErrorSnippets(combined: string): Promise<string> {
+    const matches = Array.from(
+      combined.matchAll(/([^\s():]+\.tsx?)\((\d+),(\d+)\):\s*error TS\d+:/g)
+    ).slice(0, 5);
+    if (matches.length === 0) return '';
+
+    const snippets: string[] = [];
+    for (const m of matches) {
+      const relFile = m[1];
+      const errLine = Number(m[2]);
+      const errCol = Number(m[3]);
+      try {
+        const fullPath = path.resolve(this.workspaceRoot, relFile);
+        if (!fullPath.startsWith(`${path.resolve(this.workspaceRoot)}${path.sep}`)) {
+          continue;
+        }
+        const lines = (await fs.readFile(fullPath, 'utf8')).split('\n');
+        const start = Math.max(0, errLine - 4);
+        const end = Math.min(lines.length, errLine + 3);
+        const formatted = lines
+          .slice(start, end)
+          .map((text, idx) => {
+            const lineNum = start + idx + 1;
+            const marker = lineNum === errLine ? '>' : ' ';
+            return `${marker} ${String(lineNum).padStart(4)} | ${text}`;
+          })
+          .join('\n');
+        snippets.push(`Code context for ${relFile}:${errLine}:${errCol}:\n${formatted}`);
+      } catch {
+        // Ignore unreadable files.
+      }
+    }
+    return snippets.join('\n\n');
+  }
+
   async deleteFile(relativePath: string): Promise<BuilderToolResult> {
     const target = assertWritablePath(this.workspaceRoot, relativePath);
     await fs.rm(target, { force: true });
@@ -230,13 +382,15 @@ export class CodingAgent {
       const failureLines = combined
         .split('\n')
         .filter((line) => /not ok |✖|Error:|AssertionError|error TS|error\s+@|tests |pass |fail /i.test(line));
-      const summary =
-        failureLines.length > 0
-          ? `${failureLines.slice(-40).join('\n')}\n---\n${combined.slice(-2000)}`
-          : combined.slice(-4000);
+      const tsSnippets = await this.extractTsErrorSnippets(combined);
+      const summaryParts = [
+        failureLines.length > 0 ? failureLines.slice(-40).join('\n') : '',
+        tsSnippets,
+        combined.slice(-2000),
+      ].filter(Boolean);
       return {
         ok: false,
-        output: summary,
+        output: summaryParts.join('\n---\n'),
       };
     }
   }
@@ -278,6 +432,20 @@ export class CodingAgent {
           const content = String(args.content ?? '');
           const res = await this.writeFile(filePath, content);
           filesModified.add(filePath);
+          return { ok: res.ok, output: res.output };
+        }
+        case 'replace_in_file': {
+          const filePath = String(args.path ?? '');
+          const target = String(args.target ?? '');
+          const replacement = String(args.replacement ?? '');
+          const res = await this.replaceInFile(filePath, target, replacement);
+          if (res.ok) filesModified.add(filePath);
+          return { ok: res.ok, output: res.output };
+        }
+        case 'apply_patch': {
+          const patch = String(args.patch ?? '');
+          const res = await this.applyPatch(patch);
+          for (const f of res.files) filesModified.add(f);
           return { ok: res.ok, output: res.output };
         }
         case 'delete_file': {
@@ -329,7 +497,7 @@ export class CodingAgent {
         'HARD CONSTRAINT: This repository is a fixed Node.js (TypeScript) + Fastify monolith. Never switch languages, runtimes, or frameworks (do not propose or scaffold Python, Go, Next.js, or separate frontend apps); build strictly inside the existing src/ structure.',
         'Design and implement solutions primarily using GCP-native resources and official Google Cloud SDKs (Cloud Run, Firestore, Cloud SQL, AlloyDB, Spanner, Memorystore/Redis, Cloud Storage, BigQuery, Pub/Sub, Cloud Tasks, Secret Manager, and Vertex AI) rather than third-party SaaS alternatives.',
         'Use environment variables for service config and rely on Application Default Credentials (ADC) on Cloud Run — never hardcode secrets or tokens.',
-        'Edit files ONLY inside src/ (never modify protected platform files, Dockerfile, app.json, deploy.sh, .agentignore, .github/workflows/, or .ai/cost-approvals.jsonl).',
+        'Edit files ONLY inside src/ (never modify protected platform files, Dockerfile, app.json, deploy.sh, .agentignore, .github/workflows/, or .ai/cost-approvals.jsonl). Prefer replace_in_file or apply_patch for targeted edits instead of rewriting entire files.',
         'Use list_files and read_file first when you need fresh context (start with src/APP_README.md).',
         'IMPORTANT: Always update src/APP_README.md whenever you add, modify, or remove pages, APIs, data models, GCP resources, or env vars — it serves as shared context across sessions.',
         'When adding or changing pages, APIs, or behavior, add or update matching tests under src/tests/ (without weakening protected platform security assertions).',

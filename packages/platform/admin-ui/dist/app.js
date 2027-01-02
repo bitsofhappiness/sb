@@ -237,13 +237,16 @@
   function streamJob(jobId) {
     state.activeJobId = jobId;
     const panel = $('job-stream');
-    panel.classList.remove('hidden');
+    const badge = $('job-phase-badge');
+    if (badge) badge.textContent = 'QUEUED';
     panel.textContent = `Connected to build job ${jobId}...\n`;
+    $('logs-drawer').classList.remove('hidden');
 
     const es = new EventSource(`/__api/platform/jobs/${jobId}/events`);
     es.onmessage = (evt) => {
       try {
         const data = JSON.parse(evt.data);
+        if (badge && data.phase) badge.textContent = data.phase;
         panel.textContent += `[${data.phase}] ${data.log}\n`;
         panel.scrollTop = panel.scrollHeight;
         if (data.previewUrl) {
@@ -386,6 +389,10 @@
     renderSessions();
   };
 
+  $('btn-logs').onclick = () => $('logs-drawer').classList.remove('hidden');
+  $('btn-clear-logs').onclick = () => {
+    $('job-stream').textContent = '';
+  };
   $('btn-settings').onclick = () => $('settings-drawer').classList.remove('hidden');
   $('btn-history').onclick = () => {
     $('history-drawer').classList.remove('hidden');

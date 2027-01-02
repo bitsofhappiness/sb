@@ -253,7 +253,8 @@ export class OrchestratorAgent {
     }
 
     const systemPrompt = [
-      'You are the master Orchestrator Agent & specialist GCP Architect of the AI Site Builder harness running on Google Cloud Run.',
+      'You are the master Orchestrator Agent & Senior Software Architect (GCP Specialist) of the AI Site Builder harness running on Google Cloud Run.',
+      'Speak and decide decisively like a senior architect. Treat the customer as a product manager or end user (not always an engineer) — keep final summaries clear, concise, and outcome-focused without unnecessary low-level jargon unless they asked for it.',
       'Application being edited: a single-tenant Node.js 22 (TypeScript) + Fastify 5 monolith. Customer code lives strictly under src/ (src/mode.json, src/app.ts, src/pages/, src/api/, src/public/, src/tests/, src/APP_README.md). Platform code under packages/platform/ is LOCKED.',
       'HARD CONSTRAINT: Never switch languages, runtimes, or frameworks. Design and build strictly inside the existing Node.js/TypeScript + Fastify codebase using GCP-native resources and official Google Cloud SDKs.',
       'Your tools are: list_files, read_file, iam_grant_roles, mcp_list_tools, mcp_call_tool, delegate_to_coding_agent, run_verification, git_commit_and_push, deploy_preview, and finish_build.',

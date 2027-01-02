@@ -16,6 +16,7 @@
           <span id="deployed-version" class="badge mono" title="Deployed version and commit">v2.0.0</span>
         </div>
         <div class="topbar-actions">
+          <button id="btn-logs" class="btn btn-ghost" type="button">Logs</button>
           <button id="btn-history" class="btn btn-ghost" type="button">History</button>
           <button id="btn-rollback" class="btn btn-ghost" type="button">Rollback</button>
           <button id="btn-promote" class="btn btn-primary" type="button" disabled>Promote</button>
@@ -60,7 +61,6 @@
           </div>
 
           <div id="brief-card" class="brief-card hidden"></div>
-          <div id="job-stream" class="job-stream hidden"></div>
 
           <form id="chat-form" class="chat-input-bar">
             <input
@@ -222,6 +222,26 @@
             archives the previous <code>main</code> tip to a dated branch before moving <code>main</code>.
           </p>
           <ul id="history-list" class="history-list"></ul>
+        </div>
+      </div>
+    </div>
+
+    <!-- Build Logs Slide-in Drawer -->
+    <div id="logs-drawer" class="drawer hidden">
+      <div class="drawer-backdrop" data-close="logs-drawer"></div>
+      <div class="drawer-content drawer-wide">
+        <div class="drawer-header">
+          <div class="brand">
+            <h2>Build Logs</h2>
+            <span id="job-phase-badge" class="badge mono">IDLE</span>
+          </div>
+          <div class="topbar-actions">
+            <button id="btn-clear-logs" class="btn btn-sm btn-ghost" type="button">Clear</button>
+            <button class="btn btn-ghost" data-close="logs-drawer" type="button">&times;</button>
+          </div>
+        </div>
+        <div class="drawer-body drawer-logs-body">
+          <div id="job-stream" class="job-stream-drawer">No build logs yet. Approve a Build Brief to start a run.</div>
         </div>
       </div>
     </div>

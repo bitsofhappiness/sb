@@ -69,4 +69,36 @@ describe('CodingAgent tool-calling loop', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('applies valid unified diffs via apply_patch and blocks locked paths', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sb-patch-test-'));
+    try {
+      await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+      await fs.writeFile(path.join(tmpDir, 'src/demo.ts'), 'export const val = 1;\n', 'utf8');
+
+      const agent = new CodingAgent(tmpDir);
+      const okPatch = [
+        '--- a/src/demo.ts',
+        '+++ b/src/demo.ts',
+        '@@ -1 +1 @@',
+        '-export const val = 1;',
+        '+export const val = 2;',
+      ].join('\n');
+
+      const res = await agent.applyPatch(okPatch);
+      assert.equal(res.ok, true);
+      assert.equal(await fs.readFile(path.join(tmpDir, 'src/demo.ts'), 'utf8'), 'export const val = 2;\n');
+
+      const lockedPatch = [
+        '--- a/Dockerfile',
+        '+++ b/Dockerfile',
+        '@@ -1 +1 @@',
+        '-FROM node:22-slim',
+        '+FROM alpine',
+      ].join('\n');
+      await assert.rejects(() => agent.applyPatch(lockedPatch), /PROTECTED_ZONE_VIOLATION/);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
