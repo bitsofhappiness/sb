@@ -179,6 +179,12 @@ finalize_service() {
     --update-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT_ID},CLOUD_RUN_REGION=${REGION},VERTEX_AI_LOCATION=${VERTEX_AI_LOCATION},SERVICE_NAME=${SERVICE_NAME},GEMINI_MODEL=${GEMINI_MODEL},ARTIFACT_REGISTRY_REPO=${ARTIFACT_REPO},BUILD_STAGING_BUCKET=${STAGING_BUCKET},GIT_COMMIT_SHA=${GIT_COMMIT_SHA}" \
     --project="${PROJECT_ID}" >/dev/null
 
+  echo "Routing 100% traffic to latest Cloud Run revision..."
+  gcloud run services update-traffic "${SERVICE_NAME}" \
+    --region="${REGION}" \
+    --to-latest \
+    --project="${PROJECT_ID}" >/dev/null
+
   SERVICE_URL=$(gcloud run services describe "${SERVICE_NAME}" \
     --region="${REGION}" \
     --project="${PROJECT_ID}" \

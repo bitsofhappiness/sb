@@ -135,7 +135,10 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
       });
       const serveAdminIndex = async (_req: unknown, reply: import('fastify').FastifyReply) => {
         const html = await fs.readFile(path.join(adminUiDistPath, 'index.html'), 'utf8');
-        return reply.type('text/html; charset=utf-8').send(html);
+        return reply
+          .header('Cache-Control', 'no-store')
+          .type('text/html; charset=utf-8')
+          .send(html);
       };
       adminUi.get('/', serveAdminIndex);
     },
